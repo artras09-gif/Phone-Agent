@@ -143,7 +143,10 @@ MIGRATIONS = {
                 # Кнопки «новый заголовок / новое описание / всё заново» (27.11):
                 # redo — что переделать; facts — разбор ролика и подпись автора,
                 # чтобы новое описание писать без повторного скачивания.
-                ("redo", "TEXT DEFAULT ''"), ("facts", "TEXT DEFAULT ''")],
+                ("redo", "TEXT DEFAULT ''"), ("facts", "TEXT DEFAULT ''"),
+                # 29.11: где съёмка и где лицо по мнению модели — чтобы новый
+                # заголовок вышел в той же обрезке, без повторного вопроса.
+                ("frame", "TEXT DEFAULT ''")],
 }
 
 # Чей это телефон. Пустая строка — «до разделения» и «телефон один»: такие
@@ -365,7 +368,7 @@ def stock_add(file, chat, thread, msg, sender="", at=None):
 
 
 MONTAGE_FIELDS = ("status", "title", "caption", "error", "stock_msg", "done_at",
-                  "variants", "pick", "tpl", "theme", "out_file", "redo", "facts")
+                  "variants", "pick", "tpl", "theme", "out_file", "redo", "facts", "frame")
 
 
 def montage_add(url="", file_id="", note="", chat="", thread="", msg=0):

@@ -153,6 +153,112 @@ say(montage.content_box(frames_like([], (0, SH)), SW, SH) is None, "съёмка
 say(montage.content_box(frames_like(range(60, 72), (0, 0)), SW, SH) is None,
     "одни неподвижные буквы — съёмки не нашёл, не режу")
 
+print("2б. Поля не только чёрные (29.11: белые полосы вышли в готовый ролик)")
+
+
+def frames_field(top, bottom, shot, side=None, text_rows=(), count=5):
+    """Кадры с полями заданной яркости: top/bottom — цвет верхнего и нижнего
+    поля, shot — строки съёмки, side — (цвет, ширина) полей по бокам."""
+    out = []
+    for k in range(count):
+        rnd = random.Random(k)
+        fr = bytearray(SW * SH)
+        for y in range(SH):
+            for x in range(SW):
+                fr[y * SW + x] = top if y < shot[0] else bottom
+        for y in text_rows:
+            for x in range(20, 108):
+                fr[y * SW + x] = 0 if (x * 7 + y) % 3 else top          # чёрные буквы на поле
+        for y in range(*shot):
+            for x in range(SW):
+                if side and (x < side[1] or x >= SW - side[1]):
+                    fr[y * SW + x] = side[0]
+                else:
+                    fr[y * SW + x] = rnd.randrange(0, 250)
+        out.append(bytes(fr))
+    return out
+
+
+box = montage.content_box(frames_field(255, 255, (40, 190)), SW, SH)
+say(box == (0, 40, SW - 1, 189), f"белые полосы сверху и снизу — срезаны: {box}")
+box = montage.content_box(frames_field(255, 255, (40, 190), text_rows=range(12, 30)), SW, SH)
+say(box == (0, 40, SW - 1, 189), f"белая плашка с чёрным текстом над роликом (мем) — ушла: {box}")
+box = montage.content_box(frames_field(0, 255, (40, 190)), SW, SH)
+say(box == (0, 40, SW - 1, 189), f"сверху чёрное поле, снизу белое — оба срезаны: {box}")
+box = montage.content_box(frames_field(200, 200, (0, SH), side=(200, 20)), SW, SH)
+say(box == (20, 0, SW - 21, SH - 1), f"серые поля по бокам — срезаны: {box}")
+say(montage.content_box(frames_field(255, 255, (0, SH)), SW, SH) is None,
+    "съёмка во весь кадр, светлая — резать нечего")
+
+print("2в. Подсказка модели: размытый фон вместо полей, главное в кадре")
+
+
+def frames_blur(shot=(60, 170), count=5):
+    """Вокруг съёмки — размытая копия (плавная, чуть меняется), съёмка — плавная картинка,
+    которая двигается. Граница съёмки стоит на месте во всех кадрах."""
+    import math
+    out = []
+    for k in range(count):
+        fr = bytearray(SW * SH)
+        for y in range(SH):
+            for x in range(SW):
+                if shot[0] <= y < shot[1]:
+                    v = 128 + 100 * math.sin((x + y * 0.5 + k * 7) / 9)
+                else:
+                    v = 90 + 40 * math.sin((x + k * 5) / 25) + 20 * math.sin(y / 15)
+                fr[y * SW + x] = int(v)
+        out.append(bytes(fr))
+    return out
+
+
+blur = frames_blur()
+say(montage.content_box(blur, SW, SH) is None, "по точкам размытый фон не отличить от съёмки — ровных полей нет")
+box = montage.model_box(blur, SW, SH, (0, 0.24, 1, 0.77))
+say(box == (0, 60, SW - 1, 169), f"модель назвала края приблизительно — режем по настоящей границе: {box}")
+say(montage.model_box(blur, SW, SH, (0, 0, 1, 1)) is None, "модель: съёмка во весь кадр — не режем")
+say(montage.model_box(blur, SW, SH, (0, 0.05, 1, 0.95)) is None,
+    "модель показала мимо: рядом с её краем нет границы — не режем")
+
+
+def frames_soft_bottom(shot=(60, 168), count=5):
+    """Как размытый фон, но внизу граница съёмки слабая (тёмное на тёмном)."""
+    out = []
+    for fr in frames_blur(shot, count):
+        fr = bytearray(fr)
+        for y in range(shot[1], SH):
+            fr[y * SW:(y + 1) * SW] = fr[(shot[1] - 1) * SW:shot[1] * SW]
+        out.append(bytes(fr))
+    return out
+
+
+soft = frames_soft_bottom()
+box = montage.model_box(soft, SW, SH, (0, 0.26, 1, 0.74))
+say(box == (0, 60, SW - 1, 167), f"ролик по центру, нижний край слабый — взят зеркально к верхнему: {box}")
+box = montage.model_box(soft, SW, SH, (0, 0.26, 1, 0.9))
+say(box == (0, 60, SW - 1, SH - 1), f"не по центру — слабый край не режем, только найденный: {box}")
+say(montage.look_box([0, 24, 100, 77]) == (0.0, 0.24, 1.0, 0.77) and montage.look_box("мимо") is None
+    and montage.look_box([50, 50, 52, 52]) is None, "ответ модели в процентах → доли, мусор отброшен")
+_saved_af = montage._ask_frame
+montage._ask_frame = lambda *a: {"faces": [[17, 13, 47, 34], [0, 19, 8, 41], "мусор", [5, 5, 5.5, 5.5]]}
+say(montage.face_hint("в", "ff", {}) == (0.17, 0.13, 0.47, 0.34), "из лиц модели — самое крупное, мусор отброшен")
+montage._ask_frame = lambda *a: {"faces": []}
+say(montage.face_hint("в", "ff", {}) is None, "лиц нет — не двигаем")
+montage._ask_frame = _saved_af
+for args, want, why in [
+        ((-136, 2190, (0.05, 0.15), 300, 1450), 258, "лицо наверху под заголовком — ролик опущен, лицо в окне с запасом"),
+        ((-136, 2190, (0.4, 0.5), 300, 1450), -136, "лицо и так в окне — не двигаем"),
+        ((-136, 2190, (0.85, 0.95), 300, 1450), -700, "лицо внизу под подписью канала — ролик поднят"),
+        ((-136, 2190, (0.0, 0.05), 300, 1450), 300, "лицо у самого верха — опускаем, но щелей между плашками нет")]:
+    got = montage.place_focus(*args)
+    say(got == want, f"{why}: y {got}")
+asked_frames = []
+import vision as _v  # noqa: E402
+_saved_ask = _v.ask
+_v.ask = lambda png, prompt, **k: (asked_frames.append(prompt), '{"frame": [0, 16, 100, 59]}')[1]
+got = montage.frame_hint(os.devnull, "нет-такого-ffmpeg", {"duration": 4})
+say(got is None and not asked_frames, "кадр не снялся — модель не спрашиваем, монтаж идёт без подсказки")
+_v.ask = _saved_ask
+
 print("3. Чистка текстов")
 say(montage._clean_title("«Putin» llega a Pekín 🇨🇳. #news", font) == "PUTIN LLEGA A PEKÍN",
     "заголовок: без кавычек, эмодзи, хэштегов и точки, капсом")
@@ -627,8 +733,15 @@ def fake_texts(tpl_, source, author="", board=b"", user_title="", rejected=None,
 montage.write_texts = fake_texts
 
 
-def fake_render(src, title, tpl_, out, tools, meta=None, cap_mb=None):
+looks, hints = [], []
+montage.frame_hint = lambda path, ff, meta: (hints.append(path), (0.0, 0.1, 1.0, 0.9))[1]
+montage.face_hint = lambda path, ff, meta: (hints.append(path), (0.3, 0.1, 0.5, 0.2))[1]
+
+
+def fake_render(src, title, tpl_, out, tools, meta=None, cap_mb=None, hint=None, face=None):
     renders.append((title, cap_mb))
+    looks.append(hint() if hint else None)    # ровных полей «нет» — спросили модель
+    looks.append(face() if face else None)    # ролик «высокий» — спросили про лицо
     with open(out, "wb") as f:
         f.write(b"v" * 2048)
 
@@ -668,6 +781,9 @@ say([[(b["text"], b["callback_data"]) for b in row_] for row_ in keys]
     f"под «готово» — «Одобрить», «Заголовок», «Описание», «Всё заново»: {keys}")
 say(jobs.montage_get(1)["facts"] == "РАЗБОР-1" and jobs.montage_get(1)["theme"] == "встреча Кима и Путина",
     "разбор ролика сохранён в заказе — для нового описания без скачивания")
+say(looks[-2:] == [(0.0, 0.1, 1.0, 0.9), (0.3, 0.1, 0.5, 0.2)]
+    and json.loads(jobs.montage_get(1)["frame"]) == {"frame": [0.0, 0.1, 1.0, 0.9], "face": [0.3, 0.1, 0.5, 0.2]},
+    f"где съёмка и где лицо по мнению модели — в рендер и в заказ (для переделки): {looks[-2:]}")
 
 print("7б. Видео файлом из Telegram — главный путь, пока ссылки не готовы")
 uploads.clear()
@@ -832,6 +948,7 @@ say(note == "перемонтирую" and jobs.montage_get(tid)["redo"] == "tit
 say(mem["rejected"][-1]["title"] == "🧐 Kim y putin" and not mem["rejected"][-1].get("what"),
     f"в отвергнутое — заголовок: {mem['rejected'][-1]}")
 api.clear()
+hints_before = len(hints)
 montage.process(tid)
 row = jobs.montage_get(tid)
 say(texts["redo"] == "title" and texts["user_title"] == "" and texts["board"] == b""
@@ -841,6 +958,8 @@ say(renders and renders[-1][0] == "NUEVO | TÍTULO" and row["title"] == "NUEVO |
     and row["stock_msg"] not in (0, before["stock_msg"])
     and ("deleteMessage", before["stock_msg"]) in [(m, p.get("message_id")) for m, p in api],
     "перемонтировано с новым заголовком, прежнее видео в запасах заменено")
+say(looks[-2:] == [(0.0, 0.1, 1.0, 0.9), (0.3, 0.1, 0.5, 0.2)] and len(hints) == hints_before,
+    f"новый заголовок — та же обрезка и место, модель второй раз не спрашиваем: {looks[-2:]}")
 
 approved = jobs.montage_get(tid)
 started.clear()
@@ -1061,6 +1180,46 @@ if ff:
     say(meta["w"] == 1080 and meta["h"] == 1920 and meta["audio"] and 1.8 < meta["duration"] < 2.3,
         f"вышло 1080x1920 со звуком, {meta['duration']:.1f} с")
     say(not os.path.exists(out + ".parts"), "рабочая папка рендера убрана")
+    # 29.11: белые поля над и под съёмкой вышли в готовый ролик.
+    white = os.path.join(tmp, "white.mp4")
+    subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2",
+                    "-vf", "pad=640:460:0:40:white", "-c:v", "libx264", "-pix_fmt", "yuv420p", white],
+                   check=True)
+    info = montage.render(white, "EL GESTO | QUE MANDA", tpl, out, (ff, fp))
+    black = os.path.join(tmp, "black.mp4")
+    subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2",
+                    "-vf", "pad=640:460:0:40:black", "-c:v", "libx264", "-pix_fmt", "yuv420p", black],
+                   check=True)
+    same = montage.detect_content(black, ff, montage.probe(black, None, ff))
+    # По краю — клетка внутрь (там серая полоса сжатия), как всегда было у чёрных полей.
+    say(info["crop"] and info["crop"] == same and 40 <= info["crop"][3] <= 56
+        and 336 <= info["crop"][1] <= 360,
+        f"белые полосы у исходника — срезаны так же, как чёрные: crop {info['crop']}")
+    tall = os.path.join(tmp, "tall.mp4")
+    subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=360x760:r=25:d=2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", tall], check=True)
+    plain = montage.render(tall, "EL GESTO | QUE MANDA", tpl, out, (ff, fp))
+    info = montage.render(tall, "EL GESTO | QUE MANDA", tpl, out, (ff, fp),
+                          face=lambda: (0.3, 0.02, 0.6, 0.15))
+    asked_face = []
+    short = montage.render(src, "EL GESTO | QUE MANDA", tpl, out, (ff, fp),
+                           face=lambda: asked_face.append(1))
+    say(not plain["shifted"] and info["shifted"] and info["video"][3] > plain["video"][3]
+        and not asked_face,
+        f"высокий ролик, лицо наверху — опущен из-под заголовка: y {plain['video'][3]} → "
+        f"{info['video'][3]}; про невысокий модель не спрашиваем")
+    # Размытая копия ролика вместо полей: по точкам не видно, режем по подсказке модели.
+    blurry = os.path.join(tmp, "blurry.mp4")
+    subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2",
+                    "-filter_complex", "[0:v]split[a][b];[a]scale=-2:1280,crop=720:1280,boxblur=24:2[bg];"
+                    "[b]scale=720:-2[fg];[bg][fg]overlay=0:(H-h)/2", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", blurry], check=True)
+    plain = montage.render(blurry, "EL GESTO | QUE MANDA", tpl, out, (ff, fp))
+    info = montage.render(blurry, "EL GESTO | QUE MANDA", tpl, out, (ff, fp),
+                          hint=lambda: (0.0, 0.34, 1.0, 0.66))
+    say(plain["crop"] is None and info["crop"] and 380 <= info["crop"][1] <= 405
+        and 437 <= info["crop"][3] <= 452,
+        f"размытый фон вокруг — срезан по подсказке модели: crop {info['crop']} (съёмка 405 в 437)")
     if fp:
         kinds = subprocess.run([fp, "-v", "error", "-show_entries", "stream=codec_type", "-of",
                                 "csv=p=0", out], capture_output=True, text=True).stdout.split()

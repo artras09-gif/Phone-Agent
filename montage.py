@@ -310,11 +310,18 @@ def title_top(vh, vy, tpl):
 # буквы на чёрном и стоит на месте. Без сторонних библиотек: несколько
 # маленьких серых кадров сырыми байтами из ffmpeg.
 
+#
+# Поле бывает не только чёрным (29.11: белые полосы над и под съёмкой так и
+# вышли в готовый ролик — белое считалось «ярко занятой» строкой, то есть
+# съёмкой). Поэтому «пусто» меряется не яркостью, а отличием от цвета поля, а
+# цвет поля берётся с краёв кадра — если край ровный во всех кадрах.
+
 PROBE_W = 128              # ширина серых кадров для разбора
-DARK = 28                  # ярче этого — уже не чёрное поле
+DARK = 28                  # дальше этого от цвета поля — уже не поле
 ROW_SURE = 0.9             # так плотно занята картинкой — съёмка, даже если стоит
 MOVE = 0.5                 # средняя разница яркости между кадрами: строка «живая»
-BAR_MAX = 20               # самая яркая точка чёрного поля (сжатие даёт шум)
+BAR_MAX = 20               # самое большое отличие точки поля от его цвета (шум сжатия)
+EDGE_FLAT = 16             # разброс яркости ровного края — это поле, а не съёмка
 
 
 def _gray_frames(path, ffmpeg, meta, count=7):
@@ -350,19 +357,36 @@ def _longest_run(flags, gap=2):
     return best
 
 
+def field_colors(frames, sw, sh):
+    """Цвета полей: яркость краёв кадра (верх, низ, бока), если край ровный во
+    всех кадрах. Ровных краёв нет — [0]: чёрное поле, как было всегда."""
+    found = []
+    edges = [[y * sw + x for x in range(sw)] for y in (0, sh - 1)]
+    edges += [[y * sw + x for y in range(sh)] for x in (0, sw - 1)]
+    for cells in edges:
+        px = sorted(fr[i] for fr in frames for i in cells)
+        if px and px[-1] - px[0] <= EDGE_FLAT:
+            c = px[len(px) // 2]
+            if all(abs(c - o) > EDGE_FLAT for o in found):
+                found.append(c)
+    return found or [0]
+
+
 def content_box(frames, sw, sh):
     """Полоса съёмки по серым кадрам: (x1, y1, x2, y2) в клетках PROBE_W x sh
     (концы включительно) или None — не нашлась или это весь кадр."""
     if not frames:
         return None
     n = len(frames)
+    # Насколько точка не похожа на поле: 0..255 → отличие от ближайшего цвета поля.
+    near = [min(abs(v - c) for c in field_colors(frames, sw, sh)) for v in range(256)]
     rows, moves = [0.0] * sh, [0.0] * sh
     for k, fr in enumerate(frames):
         for y in range(sh):
             line = fr[y * sw:(y + 1) * sw]
             lit = 0
             for x in range(sw):
-                if line[x] > DARK:
+                if near[line[x]] > DARK:
                     lit += 1
             rows[y] += lit / sw
             if k:
@@ -383,7 +407,7 @@ def content_box(frames, sw, sh):
     # Поля слева и справа — чистый чёрный по всей высоте полосы во всех
     # кадрах. Тёмная съёмка тоже бывает «пустой» по занятости, но хоть
     # где-то в столбце светлее поля — поэтому меряем самую яркую точку.
-    peak = [max(fr[y * sw + x] for fr in frames for y in range(y1, y2 + 1)) for x in range(sw)]
+    peak = [max(near[fr[y * sw + x]] for fr in frames for y in range(y1, y2 + 1)) for x in range(sw)]
     x1, x2 = _longest_run([p > BAR_MAX for p in peak], gap=2)
     # Поля по бокам у настоящих исходников симметричны (ролик по центру).
     # Чёрное только с одной стороны — это тёмный угол самой съёмки (ночь),
@@ -395,12 +419,158 @@ def content_box(frames, sw, sh):
     return x1, y1, x2, y2
 
 
-def detect_content(path, ffmpeg, meta):
+# ------------------------------------------------ подсказка модели (29.11)
+#
+# По точкам находятся только ровные поля. Размытая копия ролика вместо полей,
+# рамка с узором, видео внутри скриншота поста — для точек это «живая»
+# картинка. Тогда спрашиваем модель по одному кадру, где сама съёмка: на
+# пробе 29.11 она называла границу размытого фона с точностью до процента и
+# одинаково с раза на раз (а по раскадровке 4x4 — нет: повторяла образец из
+# вопроса). Режем всё равно не по её числам, а по ближайшей ПОСТОЯННОЙ
+# границе в кадрах: край съёмки стоит на месте во всех кадрах, края внутри
+# съёмки двигаются. Нет такой границы рядом — эту сторону не режем; у ролика
+# по центру слабый край берём зеркально к найденному.
+#
+# Высокий вертикальный ролик заходит под плашки заголовка и подписи канала,
+# и под заголовком оставалась голова человека. «Где главное» модель называла
+# общими словами («почти весь кадр»), а лица — точно: по самому крупному лицу
+# ролик и сдвигается, чтобы оно было между плашками (`place_focus`).
+
+EDGE_MIN = 14        # перепад яркости на границе съёмки — в КАЖДОМ кадре не меньше
+SNAP = 0.04          # граница ищется не дальше 4 % от места, названного моделью
+CUT_MIN = 0.03       # меньше 3 % стороны — модель имела в виду «во весь кадр»
+MIRROR = 0.02        # поля сверху и снизу (слева и справа) равны — ролик по центру
+
+FRAME_ASK = ("Это один кадр видео. Где на нём сама съёмка — без полей, размытой копии видео "
+             "вокруг, рамок и плашек с текстом? Посмотри внимательно на кадр. Ответ только JSON: "
+             "{\"frame\": [лево, верх, право, низ]} — проценты ширины и высоты кадра.")
+# Лица модель находит точно (проба 29.11: голова охранника — [17, 13, 47, 34] при
+# настоящих ~[15, 12, 47, 33], одинаково с двух попыток), в отличие от «главного».
+FACE_ASK = ("Это один кадр видео. Найди лица людей. Ответ только JSON: "
+            "{\"faces\": [[лево, верх, право, низ], ...]} — рамка каждого лица (только лицо и "
+            "волосы, без тела) в процентах ширины и высоты кадра. Лиц нет — пустой список.")
+
+
+def look_box(value, least=0.1):
+    """[лево, верх, право, низ] в процентах кадра → доли (x1, y1, x2, y2) или
+    None. Рамка уже `least` по любой стороне — мусор."""
+    try:
+        x1, y1, x2, y2 = (float(v) / 100 for v in value)
+    except (TypeError, ValueError):
+        return None
+    x1, y1, x2, y2 = max(0.0, x1), max(0.0, y1), min(1.0, x2), min(1.0, y2)
+    if x2 - x1 < least or y2 - y1 < least:
+        return None
+    return round(x1, 3), round(y1, 3), round(x2, 3), round(y2, 3)
+
+
+def _ask_frame(path, ffmpeg, meta, prompt):
+    """Вопрос модели по одному кадру из середины ролика: словарь из её JSON
+    или None. Любая неудача — None: без подсказки монтаж идёт как раньше."""
+    import vision
+
+    at = max(0.0, (meta.get("duration") or 0) * 0.5)
+    try:
+        res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", path,
+                    "-frames:v", "1", "-vf", "scale=720:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+                   BOARD_FRAME_SEC, step="кадр для модели")
+        if res.stdout[:4] != b"\x89PNG":
+            return None
+        raw = vision.ask(res.stdout, prompt, max_tokens=300, temperature=0.1, timeout=90, shrink=1)
+        data = vision._json_from(raw or "")
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def frame_hint(path, ffmpeg, meta):
+    """Где сама съёмка по мнению модели: доли кадра (x1, y1, x2, y2) или None."""
+    data = _ask_frame(path, ffmpeg, meta, FRAME_ASK)
+    return look_box(data.get("frame")) if data else None
+
+
+def face_hint(path, ffmpeg, meta):
+    """Самое крупное лицо в кадре по мнению модели: доли кадра или None."""
+    data = _ask_frame(path, ffmpeg, meta, FACE_ASK)
+    faces = [look_box(f, least=0.02) for f in (data or {}).get("faces") or [] if isinstance(f, list)]
+    faces = [f for f in faces if f]
+    return max(faces, key=lambda f: (f[2] - f[0]) * (f[3] - f[1])) if faces else None
+
+
+def _snap(strength, at, size):
+    """Самая сильная граница не дальше SNAP от `at` (в клетках): индекс или None."""
+    reach = max(2, int(size * SNAP))
+    near = range(max(1, int(round(at)) - reach), min(size - 1, int(round(at)) + reach) + 1)
+    best = max(near, key=lambda i: strength[i], default=None)
+    return best if best is not None and strength[best] >= EDGE_MIN else None
+
+
+def _cut(strength, size, lo, hi):
+    """Края съёмки (первая и последняя клетка) по долям модели `lo`, `hi`."""
+    first = _snap(strength, lo * size, size) if lo >= CUT_MIN else None
+    after = _snap(strength, hi * size, size) if hi <= 1 - CUT_MIN else None
+    if abs(lo - (1 - hi)) <= MIRROR:            # по центру: слабый край — зеркально
+        if first and not after:
+            after = size - first
+        elif after and not first:
+            first = size - after
+    return (first or 0), (after - 1 if after else size - 1)
+
+
+def model_box(frames, sw, sh, frame):
+    """Полоса съёмки по подсказке модели, края — по постоянным границам в
+    кадрах: (x1, y1, x2, y2) в клетках или None — резать нечего или нельзя."""
+    if not frames or not frame:
+        return None
+    fx1, fy1, fx2, fy2 = frame
+    # Граница между строками y-1 и y: самый слабый перепад среди кадров —
+    # у постоянной границы он большой во всех, у движущейся съёмки — нет.
+    rows = [0.0] + [min(sum(abs(fr[y * sw + x] - fr[(y - 1) * sw + x]) for x in range(sw)) / sw
+                        for fr in frames) for y in range(1, sh)]
+    top, bottom = _cut(rows, sh, fy1, fy2)
+    span = range(top, bottom + 1)
+    cols = [0.0] + [min(sum(abs(fr[y * sw + x] - fr[y * sw + x - 1]) for y in span) / len(span)
+                        for fr in frames) for x in range(1, sw)]
+    left, right = _cut(cols, sw, fx1, fx2)
+    if (left, top, right, bottom) == (0, 0, sw - 1, sh - 1):
+        return None
+    # Горизонтальный ролик на размытом фоне в вертикальном кадре — около трети
+    # высоты; совсем узкая полоса — уже не съёмка, а ошибка.
+    if right - left + 1 < sw * 0.2 or bottom - top + 1 < sh * 0.2:
+        return None
+    return left, top, right, bottom
+
+
+def place_focus(vy, vh, focus, top, bottom):
+    """Высокий ролик видно только между плашками (`top`..`bottom`). Сдвигаем
+    его по высоте так, чтобы `focus` (доли y1, y2 по высоте ролика — лицо)
+    было в этом окне с запасом, а само окно оставалось закрыто роликом без
+    щелей. Возвращает новый y."""
+    margin = max(24, int((bottom - top) * 0.06))
+    f1, f2 = vy + focus[0] * vh, vy + focus[1] * vh
+    if f2 - f1 > bottom - top - 2 * margin:
+        shift = (top + bottom) / 2 - (f1 + f2) / 2        # не влезает — по центру окна
+    elif f1 < top + margin:
+        shift = top + margin - f1
+    elif f2 > bottom - margin:
+        shift = bottom - margin - f2
+    else:
+        return vy
+    y = int(min(top, max(bottom - vh, vy + shift))) // 2 * 2
+    return y + 2 if y + vh < bottom else y
+
+
+def detect_content(path, ffmpeg, meta, hint=None):
     """Где в исходнике сама съёмка: (w, h, x, y) в пикселях показа для
     фильтра crop — или None (обрезать нечего / не понять). По краю — на
-    одну клетку внутрь: на границе поля и съёмки бывает серая полоса."""
+    одну клетку внутрь: на границе поля и съёмки бывает серая полоса.
+    `hint()` — подсказка модели (доли кадра), спрашивается только когда
+    ровных полей нет: ею режется размытый фон и рамки."""
     sh, frames = _gray_frames(path, ffmpeg, meta)
     box = content_box(frames, PROBE_W, sh)
+    if box is None and hint is not None:
+        frame = hint()
+        box = model_box(frames, PROBE_W, sh, frame) if frame else None
     if box is None:
         return None
     x1, y1, x2, y2 = box
@@ -586,19 +756,24 @@ def _color(value):
     return "0x" + str(value).lstrip("#").upper()
 
 
-def render(src, title, tpl, out, tools, meta=None, cap_mb=None):
+def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, face=None):
     """Смонтировать ролик по шаблону в `out` (mp4, H.264 + AAC).
 
     Всё, что рисуется, кладётся в рабочую папку рядом с `out` и зовётся
     относительными именами: в фильтрах ffmpeg двоеточие пути Windows («C:»)
     пришлось бы экранировать в два слоя, а текст заголовка идёт файлом
-    (`textfile`, без разбора `%`), чтобы кавычки и запятые не ломали фильтр."""
+    (`textfile`, без разбора `%`), чтобы кавычки и запятые не ломали фильтр.
+
+    `hint()` — где съёмка по мнению модели (`detect_content`); `face()` — где
+    самое крупное лицо: спрашивается, только если ролик выше места между
+    плашками, и ролик сдвигается так, чтобы лицо не ушло под заголовок."""
     ffmpeg, ffprobe = tools
     meta = meta or probe(src, ffprobe, ffmpeg)
     width, height = tpl["size"]
     fps = int(tpl.get("fps", 30))
     try:
-        crop = detect_content(src, ffmpeg, meta) if tpl["video"].get("crop_bars", True) else None
+        crop = (detect_content(src, ffmpeg, meta, hint)
+                if tpl["video"].get("crop_bars", True) else None)
     except MontageError:
         crop = None                 # поля не нашлись — монтируем без обрезки, а не падаем
     cw, ch = (crop[0], crop[1]) if crop else (meta["w"], meta["h"])
@@ -653,6 +828,19 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None):
         if tops:
             bpad = round(badge["size"] * 0.8)
             regions.append((min(tops) - bpad, height))
+    # Высокий ролик: лицо — между плашками, а не под заголовком (29.11).
+    shifted = False
+    window = (bases[-1] + round(size * 0.3) + pad if bases else 0,
+              regions[-1][0] if badge and len(regions) > (1 if bases else 0) else height)
+    if face is not None and vh > tpl["video"]["max_height"] and window[1] - window[0] > 200:
+        box = face()
+        if box:
+            cy = crop[3] if crop else 0
+            y1 = max(0.0, (box[1] * meta["h"] - cy) / ch)
+            y2 = min(1.0, (box[3] * meta["h"] - cy) / ch)
+            if y2 - y1 > 0.01:
+                new = place_focus(vy, vh, (y1, y2), *window)
+                shifted, vy = new != vy, new
     for top, bottom in regions:
         top, bottom = max(0, top), min(height, bottom)
         if bottom > top and top < vy + vh and bottom > vy:      # ролик под текстом
@@ -701,7 +889,7 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None):
         raise MontageError("ffmpeg не смонтировал: " + (" / ".join(tail) or f"код {res.returncode}"))
     shutil.rmtree(work, ignore_errors=True)
     return {"size": size, "lines": lines, "video": (vw, vh, vx, vy), "meta": meta,
-            "crop": crop, "plates": len(plates)}
+            "crop": crop, "plates": len(plates), "shifted": shifted}
 
 
 # ------------------------------------------------------------------- тексты
@@ -1460,9 +1648,31 @@ def _make(row, work, say):
                         facts=facts, keep=keep)
     title, caption = texts["title"], texts["caption"]
 
+    # Где съёмка и где лицо по мнению модели — спрашивается, только если
+    # нужно (ровных полей нет; ролик выше места между плашками). При переделке
+    # заголовка — прошлые ответы: ролик выйдет в той же обрезке и на том же
+    # месте, без лишних вопросов.
+    asked = {}
+    if facts:
+        try:
+            saved = json.loads(row["frame"] or "{}")
+            for k in ("frame", "face"):
+                asked[k] = tuple(saved[k]) if saved.get(k) else None
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+            asked = {}
+
+    def ask(kind, fn):
+        def once():
+            if kind not in asked:
+                asked[kind] = fn(path, tools[0], meta)
+            return asked[kind]
+        return once
+
     out = os.path.join(work, "montage.mp4")
     cap = None if tb.max_download_mb() >= 2000 else CLOUD_UPLOAD_MB
-    render(path, title, tpl, out, tools, meta, cap_mb=cap)
+    render(path, title, tpl, out, tools, meta, cap_mb=cap,
+           hint=ask("frame", frame_hint), face=ask("face", face_hint))
+    texts["frame"] = json.dumps(asked) if any(asked.values()) else ""
     size_mb = os.path.getsize(out) / 1024 / 1024
     if cap and size_mb > 49.5:
         raise MontageError(f"готовое видео {size_mb:.0f} МБ, а через облако Telegram бот "
@@ -1497,7 +1707,7 @@ def _make(row, work, say):
                      variants=json.dumps(texts["variants"], ensure_ascii=False),
                      tpl=tpl["id"], theme=texts.get("theme") or row["theme"] or "",
                      out_file=video.get("file_unique_id", ""), redo="",
-                     facts=texts.get("facts") or "")
+                     facts=texts.get("facts") or "", frame=texts.get("frame") or "")
     return title, stock[2], texts, note
 
 
