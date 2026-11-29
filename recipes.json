@@ -327,6 +327,62 @@
         "desc": "экран публикации"
       },
       {
+        "op": "cover",
+        "desc": "обложка из альбома (нет — пропуск, не встала — без неё)",
+        "entry": [
+          {
+            "contains": "Изменить обложку"
+          },
+          {
+            "contains": "Edit cover"
+          },
+          {
+            "contains": "Select cover"
+          }
+        ],
+        "upload": [
+          {
+            "text": "Загрузить"
+          },
+          {
+            "text": "Upload"
+          }
+        ],
+        "save": [
+          {
+            "text": "Сохранить"
+          },
+          {
+            "text": "Save"
+          }
+        ],
+        "cancel": [
+          {
+            "text": "Отмена"
+          },
+          {
+            "text": "Cancel"
+          }
+        ],
+        "back_to": [
+          {
+            "rid": "caption_edit"
+          },
+          {
+            "contains": "Опишите"
+          },
+          {
+            "contains": "Describe"
+          },
+          {
+            "contains": "Добавьте описание"
+          },
+          {
+            "contains": "Add description"
+          }
+        ]
+      },
+      {
         "op": "tap",
         "any": [
           {
@@ -383,8 +439,9 @@
         "desc": "ФИНАЛЬНАЯ КНОПКА"
       }
     ],
-    "rev": 4,
+    "rev": 5,
     "_note": [
+      "rev 5 (2026-11-30): шаг cover — обложка из альбома Telegram («Изменить обложку» → «Загрузить»), сверка картинки; не встала — пост без неё",
       "rev 4 (живьём 2026-11-13, оба телефона): клетки галереи сменили id — теперь кружок",
       "выбора ipj, длина gtc (было eve/ioj и dp3). Такие id TikTok меняет с каждой версией,",
       "поэтому pick_video ищет клетку ещё и по подписи длины «00:09» (cell_by_duration):",
@@ -639,6 +696,73 @@
         "desc": "экран публикации"
       },
       {
+        "op": "cover",
+        "desc": "обложка из альбома (нет — пропуск, не встала — без неё)",
+        "entry": [
+          {
+            "contains": "Изменить обложку"
+          },
+          {
+            "contains": "Edit cover"
+          }
+        ],
+        "upload": [
+          {
+            "rid": "add_from_gallery"
+          },
+          {
+            "contains": "Добавить из фотопленки"
+          },
+          {
+            "contains": "Add from camera roll"
+          }
+        ],
+        "save": [
+          {
+            "text": "Готово"
+          },
+          {
+            "text": "Done"
+          },
+          {
+            "desc": "Готово"
+          },
+          {
+            "desc": "Done"
+          }
+        ],
+        "cancel": [
+          {
+            "desc": "Назад"
+          },
+          {
+            "desc": "Back"
+          }
+        ],
+        "preview": [
+          {
+            "rid": "current_cover_photo"
+          }
+        ],
+        "back_to": [
+          {
+            "rid": "caption_input_text_view"
+          },
+          {
+            "contains": "Добавьте подпись"
+          },
+          {
+            "contains": "Напишите подпись"
+          },
+          {
+            "contains": "Write a caption"
+          },
+          {
+            "contains": "Add a caption"
+          }
+        ]
+      },
+      {
         "op": "tap",
         "any": [
           {
@@ -718,7 +842,7 @@
         "leave_timeout": 45
       }
     ],
-    "rev": 11
+    "rev": 12
   },
   "shorts": {
     "package": "com.google.android.youtube",
@@ -1110,6 +1234,102 @@
       }
     ],
     "rev": 9,
+    "studio_cover": {
+      "_note": "30.11: своя картинка-значок у Shorts — только в Творческой студии, у загруженного ролика",
+      "package": "com.google.android.apps.youtube.creator",
+      "content": [
+        {
+          "desc": "Контент",
+          "clickable": true
+        },
+        {
+          "text": "Контент"
+        },
+        {
+          "desc": "Content",
+          "clickable": true
+        }
+      ],
+      "edit": [
+        {
+          "desc": "Изменить видео"
+        },
+        {
+          "contains": "Изменить видео"
+        },
+        {
+          "desc": "Edit video"
+        }
+      ],
+      "thumb": [
+        {
+          "contains": "Изменить значок",
+          "clickable": true
+        },
+        {
+          "contains": "Изменить значок"
+        },
+        {
+          "contains": "Edit thumbnail"
+        }
+      ],
+      "upload": [
+        {
+          "text": "Загрузить"
+        },
+        {
+          "desc": "Загрузить"
+        },
+        {
+          "text": "Upload"
+        }
+      ],
+      "choose": [
+        {
+          "text": "Выбрать"
+        },
+        {
+          "desc": "Выбрать"
+        },
+        {
+          "text": "Select"
+        },
+        {
+          "desc": "Select"
+        }
+      ],
+      "save": [
+        {
+          "text": "Сохранить"
+        },
+        {
+          "desc": "Сохранить"
+        },
+        {
+          "text": "Save"
+        },
+        {
+          "desc": "Save"
+        }
+      ],
+      "next": [
+        {
+          "text": "Готово"
+        },
+        {
+          "text": "Done"
+        }
+      ],
+      "preview": [
+        {
+          "contains": "Предпросмотр значка"
+        },
+        {
+          "contains": "thumbnail preview"
+        }
+      ],
+      "wait": 360
+    },
     "needs_storage": true
   },
   "facebook": {

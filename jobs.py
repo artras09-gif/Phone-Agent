@@ -129,7 +129,10 @@ MIGRATIONS = {
              # «>7» — несостоявшиеся сети повторяет задача #7. Пишется по ходу
              # публикации: по этому «Повторить» берёт только то, что не вышло,
              # и видео уходит из запасов в архив, когда вышло наконец везде.
-             ("went", "TEXT DEFAULT ''")],
+             ("went", "TEXT DEFAULT ''"),
+             # Картинка-обложка, присланная альбомом вместе с видео (30.11):
+             # путь к файлу рядом с видео. Пусто — без обложки, как раньше.
+             ("cover", "TEXT DEFAULT ''")],
     "events": [("device", "TEXT DEFAULT ''")],
     "links": [("sent", "REAL DEFAULT 0")],
     # Кнопки под «✅ готово» (2026-11-27, «оставь возможность перегенерировать,
@@ -321,24 +324,44 @@ def interrupt_running():
 
 
 def add(video_path, caption="", targets="tiktok", run_at=None, captions=None,
-        exact=False, status="pending", fingerprint="", chat="", device=None, tg=None):
+        exact=False, status="pending", fingerprint="", chat="", device=None, tg=None,
+        cover=""):
     """Задача в очередь. status="draft" — черновик из бота: видео скачано, но
     сети и время человек ещё выбирает кнопками; публиковать его нельзя.
-    `tg` — откуда видео в Telegram (см. колонку `tg`)."""
+    `tg` — откуда видео в Telegram (см. колонку `tg`); `cover` — картинка-обложка."""
     if not fingerprint and os.path.isfile(video_path):
         fingerprint = video_fingerprint(video_path)
     with connect() as con:
         cur = con.execute(
             "INSERT INTO jobs (video_path, caption, targets, run_at, created_at,"
-            " device, captions, exact, status, fingerprint, chat, tg)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " device, captions, exact, status, fingerprint, chat, tg, cover)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (video_path, caption, targets, run_at or time.time(), time.time(),
              DEVICE if device is None else device,
              json.dumps(captions or {}, ensure_ascii=False),
              1 if exact else 0, status, fingerprint, chat or "",
-             json.dumps(tg, ensure_ascii=False) if tg else ""),
+             json.dumps(tg, ensure_ascii=False) if tg else "", cover or ""),
         )
         return cur.lastrowid
+
+
+def cover_of(job):
+    """Путь к обложке задачи, если файл на месте, иначе ""."""
+    try:
+        path = job["cover"] or ""
+    except (IndexError, KeyError):
+        return ""
+    return path if path and os.path.isfile(path) else ""
+
+
+def remove_files(video_path, cover=""):
+    """Убрать видео задачи и её обложку с диска (что есть)."""
+    for path in (video_path, cover):
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def tg_source(job):

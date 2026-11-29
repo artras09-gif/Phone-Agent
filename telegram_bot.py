@@ -1769,6 +1769,14 @@ def _handle(msg):
         if shelf:
             return
 
+    # Альбом «видео + картинка» (30.11): картинка — обложка поста. Части
+    # альбома приходят отдельными сообщениями в любом порядке; картинку
+    # запоминаем молча, видео заберёт её, когда скачается (`_take_video`).
+    image = _album_image(msg) if msg.get("media_group_id") else None
+    if image:
+        _album_note(chat_id, msg, text, image)
+        return
+
     video = msg.get("video") or msg.get("document") or msg.get("animation")
     hailed = addressed
     if group and addressed and text and not text.startswith("/") \
@@ -1823,15 +1831,90 @@ def _handle(msg):
 
     # Откуда видео: после публикации по этому оно уйдёт в архив и удалится
     # из запасов (`shelve`). file_unique_id у пересылки тот же, что у оригинала.
+    album = (str(chat_id), str(msg["media_group_id"])) if msg.get("media_group_id") else None
+    if album:
+        _album_note(chat_id, msg)            # альбом «свежий» — его картинку стоит подождать
     _accept_video(video, text, {
         "chat": chat_id, "msg": msg.get("message_id"),
         "file": video.get("file_unique_id", ""),
-        "fwd": bool(msg.get("forward_origin") or msg.get("forward_date"))})
+        "fwd": bool(msg.get("forward_origin") or msg.get("forward_date"))}, album=album)
 
 
-def _accept_video(video, text, src):
+# ------------------------------------------- альбом: видео + обложка (30.11)
+#
+# «Если в посте видео прикреплён файл для обложки» — это альбом Telegram: видео
+# и картинка (сжатым фото или файлом) одним сообщением. Части альбома приходят
+# отдельными сообщениями с общим media_group_id и в любом порядке. Картинку
+# запоминаем, видео забирает её после скачивания. Нет картинки — всё как было.
+
+_ALBUMS = {}                    # (чат, media_group_id) -> {"cover", "text", "at"}
+_ALBUM_LOCK = threading.Lock()
+ALBUM_WAIT = 3.0                # картинку ждём столько после ПОСЛЕДНЕЙ части альбома
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def _album_image(msg):
+    """Картинка сообщения: {"file_id", "size", "ext"} или None. Фото — самое крупное."""
+    photos = msg.get("photo") or []
+    if photos:
+        best = max(photos, key=lambda p: (p.get("width") or 0) * (p.get("height") or 0))
+        return {"file_id": best["file_id"], "size": best.get("file_size") or 0, "ext": ".jpg"}
+    doc = msg.get("document") or {}
+    mime = str(doc.get("mime_type") or "").lower()
+    name = str(doc.get("file_name") or "").lower()
+    if doc.get("file_id") and (mime.startswith("image/") or name.endswith(IMAGE_EXT)):
+        ext = os.path.splitext(name)[1] if name.endswith(IMAGE_EXT) else             {"image/png": ".png", "image/webp": ".webp"}.get(mime, ".jpg")
+        return {"file_id": doc["file_id"], "size": doc.get("file_size") or 0, "ext": ext}
+    return None
+
+
+def _album_note(chat_id, msg, text="", image=None):
+    """Запомнить часть альбома: картинку и подпись (первые, что пришли)."""
+    key = (str(chat_id), str(msg.get("media_group_id")))
+    now = time.time()
+    with _ALBUM_LOCK:
+        for old in [k for k, v in _ALBUMS.items() if now - v["at"] > 900]:
+            del _ALBUMS[old]
+        entry = _ALBUMS.setdefault(key, {"cover": None, "text": "", "at": now})
+        entry["cover"] = entry["cover"] or image
+        entry["text"] = entry["text"] or text
+        entry["at"] = now
+
+
+def _album_take(album, queue_dir, video_path, wait=None):
+    """(путь к обложке или "", подпись картинки альбома). Обложка ложится рядом
+    с видео: «<видео>.cover.jpg». Картинка могла прийти позже видео — ждём её,
+    пока альбом «свежий»: ALBUM_WAIT секунд от его последней части (части
+    приходят почти разом, и видео к концу скачивания обычно уже не ждёт).
+    Не пришла или не скачалась — без обложки."""
+    if not album:
+        return "", ""
+    window = ALBUM_WAIT if wait is None else wait
+    while True:
+        with _ALBUM_LOCK:
+            entry = dict(_ALBUMS.get(album) or {})
+        if entry.get("cover") or time.time() >= entry.get("at", 0) + window:
+            break
+        time.sleep(0.3)
+    image, text = entry.get("cover"), entry.get("text") or ""
+    if not image:
+        return "", text
+    got = _download(image["file_id"], queue_dir, (image["size"] or 0) / 1024 / 1024)
+    if not got:
+        send("Обложку из альбома скачать не смог — видео выйдет без неё.")
+        return "", text
+    cover = os.path.splitext(video_path)[0] + ".cover" + image["ext"]
+    try:
+        os.replace(got, cover)
+    except OSError:
+        cover = got
+    return cover, text
+
+
+def _accept_video(video, text, src, album=None):
     """Видео принято: проверить размер, разобрать подпись и поставить на
-    скачивание. `src` — сообщение Telegram, из которого оно взято."""
+    скачивание. `src` — сообщение Telegram, из которого оно взято; `album` —
+    (чат, media_group_id), если видео пришло альбомом (там бывает обложка)."""
     size_mb = (video.get("file_size") or 0) / 1024 / 1024
     if size_mb > max_download_mb():
         if max_download_mb() >= 2000:
@@ -1862,7 +1945,7 @@ def _accept_video(video, text, src):
     # Куда класть — запоминаем СЕЙЧАС: пока видео качается, телефон в окне
     # могут переключить, и оно уехало бы в очередь другого телефона.
     where = (config.QUEUE_DIR, getattr(jobs, "DEVICE", ""))
-    _later(lambda: _take_video(video, text, spec, size_mb, where, src))
+    _later(lambda: _take_video(video, text, spec, size_mb, where, src, album))
 
 
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp")
@@ -2647,15 +2730,13 @@ def _drop_draft(job):
         if str(job["chat"] or "") == address:
             jobs.stock_add(src["file"], stock[0], topic, src["msg"], at=job["created_at"])
     if jobs.cancel(job["id"]) is not None:
-        try:
-            os.remove(job["video_path"])
-        except OSError:
-            pass
+        jobs.remove_files(job["video_path"], jobs.cover_of(job))
 
 
-def _take_video(video, text, spec, size_mb=0, where=None, src=None):
+def _take_video(video, text, spec, size_mb=0, where=None, src=None, album=None):
     """Скачать видео и сделать черновик (или задачу по шаблону).
-    `src` — откуда видео в Telegram, для архива и запасов (`shelve`)."""
+    `src` — откуда видео в Telegram, для архива и запасов (`shelve`);
+    `album` — картинка из того же альбома станет обложкой."""
     import postspec
 
     queue_dir, device = where or (config.QUEUE_DIR, None)
@@ -2705,6 +2786,11 @@ def _take_video(video, text, spec, size_mb=0, where=None, src=None):
         send(f"Не беру: {why}")
         return
 
+    # Картинка из того же альбома — обложка; подпись альбома бывает у неё,
+    # а не у видео.
+    cover, album_text = _album_take(album, queue_dir, path)
+    text = text or album_text
+
     if spec is None:
         # Черновик: публиковать его нельзя, пока не нажата кнопка времени.
         # Сети — все, кроме явно исключённых строкой «без ютуба» / «кроме
@@ -2718,10 +2804,7 @@ def _take_video(video, text, spec, size_mb=0, where=None, src=None):
             targets = [t for t in targets if t not in already]
         if not targets:
             send("Все сети исключены — публиковать некуда. Убери строку «без …».")
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            jobs.remove_files(path, cover)
             return
         extra = {}
         if "shorts" in targets and config.YT_TAGS and caption.strip():
@@ -2732,7 +2815,7 @@ def _take_video(video, text, spec, size_mb=0, where=None, src=None):
             extra["shorts_tags_from"] = yttags.LAST_SOURCE
         job_id = jobs.add(path, caption=caption, targets=",".join(targets),
                           status="draft", chat=reply_address(), device=device,
-                          captions=extra or None, tg=src)
+                          captions=extra or None, tg=src, cover=cover)
         _send_draft(job_id)
         return
 
@@ -2740,7 +2823,7 @@ def _take_video(video, text, spec, size_mb=0, where=None, src=None):
                       run_at=spec["when"].timestamp() if spec["when"] else None,
                       # Прислал человек — его решение: дневной лимит не держит.
                       captions=spec["captions"], exact=True,
-                      chat=reply_address(), device=device, tg=src)
+                      chat=reply_address(), device=device, tg=src, cover=cover)
     send(postspec.describe(spec, job_id) + f"\n\nОтменить: /cancel {job_id}")
     if spec["when"] is None:
         _publish_now(job_id)
@@ -2890,6 +2973,8 @@ def _draft_text(job):
     skipped = [postspec.TITLES[t] for t in TARGET_ORDER if t not in picked]
     if skipped:
         text += "Не публикую в: " + ", ".join(skipped) + "\n\n"
+    if jobs.cover_of(job):
+        text += ("🖼 Обложка — из альбома. Не встанет где-то — видео выйдет там без неё.\n\n")
     try:
         already = jobs.went_before(job["fingerprint"], skip=job["id"])
     except (IndexError, KeyError):
@@ -3046,7 +3131,7 @@ def _retry(job, chat_id, message_id):
     new_id = jobs.add(job["video_path"], caption=job["caption"], targets=",".join(left),
                       captions=jobs.captions_of(job) or None, exact=True,
                       fingerprint=job["fingerprint"], chat=job["chat"], device=job["device"],
-                      tg=jobs.tg_source(job) or None)
+                      tg=jobs.tg_source(job) or None, cover=jobs.cover_of(job))
     jobs.add_went_mark(job["id"], f">{new_id}")
     names = ", ".join(postspec.TITLES.get(t, t) for t in left)
     _edit(chat_id, message_id, f"🔁 Пост #{job['id']}: повторяю в {names} — задача #{new_id}.")
@@ -3102,10 +3187,7 @@ def _handle_callback(cq):
         note = "этой задачи уже нет"
     elif kind == "x":
         if jobs.cancel(job["id"]) is not None:
-            try:
-                os.remove(job["video_path"])
-            except OSError:
-                pass
+            jobs.remove_files(job["video_path"], jobs.cover_of(job))
             _edit(chat_id, message_id, f"✖️ Пост #{job['id']} отменён, видео удалено.")
         else:
             note = "уже опубликован или отменён"
@@ -3220,10 +3302,7 @@ def _cmd_cancel(text):
     if row is None:
         send(f"Задачи #{m.group(0)} в очереди нет — уже вышла или отменена.")
         return
-    try:
-        os.remove(row["video_path"])
-    except OSError:
-        pass
+    jobs.remove_files(row["video_path"], jobs.cover_of(row))
     send(f"Задача #{row['id']} отменена, видео удалено.")
 
 
@@ -3368,10 +3447,7 @@ def _drop_stale_drafts():
     try:
         for row in jobs.stale_drafts():
             jobs.cancel(row["id"])
-            try:
-                os.remove(row["video_path"])
-            except OSError:
-                pass
+            jobs.remove_files(row["video_path"], jobs.cover_of(row))
     except Exception:
         pass
 

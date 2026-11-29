@@ -484,6 +484,13 @@ def run_step(step, ctx, log_path, index):
             human.pause(1.0, 1.8)
         return f"старый недописанный пост сохранён в черновики ({label})"
 
+    if op == "cover":
+        # Обложка из альбома (30.11): нет обложки — пропуск, не встала —
+        # пост идёт без неё (`cover.step`).
+        import cover
+
+        return cover.step(step, ctx, log_path, index)
+
     if op == "pick_video":
         return _pick_video(step, ctx, log_path, index)
 
@@ -1882,6 +1889,7 @@ def post(video_path, caption, target, recipes=None, extra=None):
     published = False
     uploaded = False
     opened = False
+    ctx = {}
     FINAL["tapped"] = False
     try:
         if not _wake_full():
@@ -1968,6 +1976,17 @@ def post(video_path, caption, target, recipes=None, extra=None):
             uploaded = wait_upload(package, video_path, report, since=tx_open, target=target)
             if not uploaded:
                 raise StepFailed("загрузка не подтверждена")
+        if ctx.get("cover") and recipe.get("studio_cover"):
+            # Shorts: своя картинка-значок — только в Творческой студии и
+            # только у загруженного ролика (30.11). Не встал — ролик уже вышел.
+            if published:
+                import cover
+
+                report.append("  " + cover.studio(recipe["studio_cover"], ctx, report,
+                                                  log_path=log_path))
+            else:
+                report.append("  значок Shorts ставится в Студии после настоящей загрузки — "
+                              "в сухом прогоне пропущен")
         report.append("готово")
         # Маршрут прошёл — снимки шагов больше не нужны: они для разбора
         # СБОЯ, а сбоя не было. Остаётся текстовый отчёт. Иначе каждая
@@ -2008,5 +2027,9 @@ def post(video_path, caption, target, recipes=None, extra=None):
         if remote and ((not published and not FINAL["tapped"]) or uploaded):
             device.remove_remote(remote)
             device.forget_pushed(remote)
+        cover_remote = ctx.get("cover_remote")
+        if cover_remote and ((not published and not FINAL["tapped"]) or uploaded):
+            device.remove_remote(cover_remote)
+            device.forget_pushed(cover_remote)
         with open(os.path.join(log_path, "report.txt"), "w", encoding="utf-8") as f:
             f.write(report.text())

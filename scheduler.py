@@ -354,6 +354,9 @@ def _post_job(job, notify):
             text = postspec.shorts_title(text)
         text = postspec.fit(text, target)
         extra = _youtube_extra(job, captions) if target == "shorts" else None
+        cover = jobs.cover_of(job)
+        if cover:
+            extra = {**(extra or {}), "cover": cover}       # обложка из альбома (30.11)
         missing = _missing_app(target)
         if missing:
             # Facebook стоит не на каждом телефоне, а «все сети» по умолчанию
