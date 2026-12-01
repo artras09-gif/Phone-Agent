@@ -39,16 +39,38 @@ def say(good, text):
 print("команда /stats:")
 for text, want in [("/stats все", -1), ("/stats всё время", -1), ("/stats за все время", -1),
                    ("/stats all", -1), ("статистика за всё время", -1), ("/stats 1", 1),
-                   ("/stats 2", 2), ("/stats", None), ("/stats 7", 0), ("/stats за день", 1)]:
+                   ("/stats 2", 2), ("/stats", None), ("/stats 7", 0), ("/stats за день", 1),
+                   ("/stats год", -1), ("/stats за год", -1)]:
     got = bot.stats_days(text)
     say(got == want, f"«{text}» -> {got} (ждали {want})")
 
-print("кнопки периода:")
+print("кнопки периода (01.12: «за год считать как за всё время»):")
 rows = json.loads(bot._stats_markup())["inline_keyboard"]
 datas = [b["callback_data"] for row in rows for b in row]
-say("s:-1" in datas, f"есть «За всё время»: {datas}")
-say(bot.STATS_PERIODS.get(-1) == "за всё время", "подпись периода")
-say(accstats.PERIOD_WORDS.get(accstats.ALL_TIME) == "всё время", "слово периода в accstats")
+texts = {b["callback_data"]: b["text"] for row in rows for b in row}
+say(texts.get("s:-1") == "За год", f"кнопка s:-1 — «За год»: {texts.get('s:-1')!r}")
+say(bot.STATS_PERIODS.get(-1) == "за год", "подпись периода")
+say(accstats.PERIOD_WORDS.get(accstats.ALL_TIME) == "год", "слово периода в accstats")
+
+print("TikTok: самый длинный период — «365 дней» (01.12: int('') ронял весь отчёт):")
+
+
+class N:
+    def __init__(self, text="", desc="", b=(0, 0, 0, 0), clickable=False):
+        self.text, self.desc, self.bounds, self.clickable = text, desc, b, clickable
+        self.rid, self.enabled, self.selected, self.cls = "", True, False, "android.view.ViewGroup"
+
+
+TT_ROW = [N(t, b=(x, 320, x + 200, 390), clickable=True)
+          for t, x in (("7 дней", 20), ("28 дней", 240), ("60 дней", 460), ("365 дней", 680))]
+tapped = []
+real_tap, real_dump = ui.tap_node, ui.dump
+ui.tap_node = lambda n: tapped.append(n.text)
+ui.dump = lambda *a, **k: TT_ROW
+human.pause = lambda *a: None
+got = accstats._tt_longest(1080, 2400)
+say(tapped == ["365 дней"] and got, f"нажат «365 дней», подпись {got!r}")
+ui.tap_node, ui.dump = real_tap, real_dump
 
 print("кнопка s:-1 доходит до съёмки с days=-1:")
 got = []

@@ -2556,7 +2556,7 @@ def _command(text, addressed, chat_id, sender):
 # TikTok 7, Instagram 30. Один день — это вчера, полный (2026-10-28);
 # неделя — последние 7 дней по вчера (2026-12-01; в понедельник это прошлая
 # пн–вс), месяц — прошлый (2026-10-29).
-STATS_PERIODS = {1: "за вчера", 2: "за 2 дня", 0: "", -1: "за всё время",
+STATS_PERIODS = {1: "за вчера", 2: "за 2 дня", 0: "", -1: "за год",
                  "week": "за неделю (7 дней по вчера)", "month": "за прошлый месяц"}
 
 # «/stats каждый день 10:00» — время отчётов: за вчера, за неделю, за месяц.
@@ -2603,8 +2603,9 @@ def stats_days(text):
         return "week"
     if re.search(r"месяц|\bmonth\b|\bmes\b", rest):
         return "month"
-    if re.search(r"вс[её]\s*врем|\bвсё\b|\bвсе\b|\bвесь\b|\ball\b|lifetime", rest):
-        return -1                     # за всё время
+    # «За всё время» — это год (2026-12-01: «давай просто за год считать как за всё время»).
+    if re.search(r"вс[её]\s*врем|\bвсё\b|\bвсе\b|\bвесь\b|\ball\b|lifetime|\bгод\b|\byear\b|\baño\b", rest):
+        return -1                     # за год
     num = re.search(r"\d+", rest)
     if num:
         return int(num.group()) if int(num.group()) in (1, 2) else 0
@@ -2621,7 +2622,7 @@ def _stats_markup():
          {"text": "За 2 дня", "callback_data": "s:2"}],
         [{"text": "За неделю", "callback_data": "s:week"},
          {"text": "За прошлый месяц", "callback_data": "s:month"}],
-        [{"text": "За всё время", "callback_data": "s:-1"}],
+        [{"text": "За год", "callback_data": "s:-1"}],
         [{"text": "Как обычно (7–30 дней)", "callback_data": "s:0"}]]}, ensure_ascii=False)
 
 

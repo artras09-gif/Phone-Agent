@@ -876,6 +876,11 @@ def collect(net, log=None, shots=False, days=None, folder=None, tiles=True):
             except (adb.AdbError, RuntimeError, OSError) as e:
                 result["shot"] = None
                 say(f"  {TITLES[net]}: снимок статистики не вышел — {str(e)[:80]}")
+            except Exception as e:
+                # Ошибка в коде одной сети не роняет весь отчёт (01.12: int("") в
+                # TikTok — и «за всё время» не приходило ничего, ни по одной сети).
+                result["shot"] = None
+                say(f"  {TITLES[net]}: снимок статистики не вышел — сбой {type(e).__name__}: {str(e)[:80]}")
             if not abort.requested() and _route_broke(net, folder, result.get("shot")):
                 got = _self_nav(net, cfg, folder, log, days)
                 if got:
@@ -888,6 +893,8 @@ def collect(net, log=None, shots=False, days=None, folder=None, tiles=True):
         result["why"] = str(e)[:120]
     except abort.Stopped:
         result["why"] = "остановлено"
+    except Exception as e:              # остальные сети снимаются дальше
+        result["why"] = f"сбой {type(e).__name__}: {e}"[:120]
     finally:
         abort.unguard()             # закрыть приложение и уйти домой — уже можно
         device.finish_app(cfg["package"], log)
@@ -1402,7 +1409,13 @@ def numbers_table(folder, head, nets=None):
     dated = {_short_period(when)[0] for _, _, when in rows} | {_short_period(common)[0]}
     for net, views, when in rows:
         days = re.fullmatch(r"(?:последние\s+)?(\d+)\s*дн\w*", when.strip(), re.I)
-        if days and taken:
+        if days and int(days.group(1)) > 31:
+            # Отчёт за год (2026-12-01): «год» у TikTok и YouTube, «90 дн.» —
+            # у кого дольше нет (пометка под таблицей — из «…_how»). Датами
+            # через Новый год клетка вышла бы «01.12-30.11» — непонятно.
+            n = int(days.group(1))
+            cell, rest = ("год" if n >= 365 else f"{n} дн."), ""
+        elif days and taken:
             last = taken.date() - dt.timedelta(days=1)
             first = last - dt.timedelta(days=int(days.group(1)) - 1)
             cell, rest = _short_period(f"{first:%d.%m}–{last:%d.%m}")
@@ -1578,7 +1591,7 @@ ALL_TIME = -1
 # Facebook, Threads и YouTube Studio другой недели, кроме «последних 7 дней»,
 # не умеют). В понедельник это и есть прошлая неделя пн–вс — её снимает
 # плановый отчёт (`_plan_day`).
-PERIOD_WORDS = {1: "вчера", 2: "2 дня", ALL_TIME: "всё время", "week": "неделю",
+PERIOD_WORDS = {1: "вчера", 2: "2 дня", ALL_TIME: "год", "week": "неделю",
                 "month": "прошлый месяц"}
 MONTH_NAMES = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август",
                "сентябрь", "октябрь", "ноябрь", "декабрь")
@@ -2140,8 +2153,10 @@ def _tt_longest(w, h, blind=False):
     for _ in range(3):
         nodes = ui.dump(retries=2, tolerant=True)
         chips = [n for n in nodes or [] if TT_CHIP.match(_label(n)) and _sized(n) and n.bounds[1] < h * 0.35]
-        top = max(chips, key=lambda n: int(TT_CHIP.match(_label(n)).group(1)), default=None)
-        if top is not None and TT_CHIP.match(_label(top)).group(1) == "365":
+        # Число — вторая группа: первая — «начало строки или пробел» (с 30.10
+        # TT_CHIP ищет и «Last 7 days»), int("") ронял весь отчёт за год.
+        top = max(chips, key=lambda n: int(TT_CHIP.match(_label(n)).group(2)), default=None)
+        if top is not None and TT_CHIP.match(_label(top)).group(2) == "365":
             ui.tap_node(_clickable_at(nodes, top))
             human.pause(4, 5)
             return _tt_range_text(ui.dump(retries=2, tolerant=True), h) or "365 дней"
@@ -2797,7 +2812,7 @@ def _shot_tiktok(folder, w, h, days=None):
             picked = shown_text
     note = f"за {span}" if span else ""
     if days == ALL_TIME:
-        note = (f"за {picked} — дольше TikTok Studio не показывает; всё время — на плитках профиля"
+        note = (f"за {picked}"
                 if picked else "период 365 дней выбрать не вышло" + (f" — показано {span}" if span else ""))
     elif days:
         if picked is None:
@@ -2819,6 +2834,8 @@ def _shot_tiktok(folder, w, h, days=None):
     if path:
         shown = _range_of(shown_text)
         when = _span(*shown) if shown else ""
+        if days == ALL_TIME and picked:
+            when = "365 дней"          # подпись с годами («30 нояб 2025 - 29 нояб 2026») — в клетку «год»
         if days and days != ALL_TIME and picked is None:
             # Период не выбрался — число не выдаём за вчера (2026-10-30: «он
             # за 7 дней отправляет всё»), и говорим, что было в календаре.
@@ -2882,7 +2899,6 @@ def _yt_realtime(w, h):
 YT_CHIP = re.compile(r"^\s*\d+\s*(дн|d|day|días?|dias?)\b", re.I)
 YT_MONTH = re.compile(r"^\s*28\s*(дн|d|day|días?|dias?)\b", re.I)
 YT_WEEK = re.compile(r"^\s*7\s*(дн|d|day|días?|dias?)\b", re.I)
-YT_LIFETIME = re.compile(r"вс[её]\s+врем|lifetime|desde siempre|desde el principio|todo el tiempo", re.I)
 
 
 def _yt_views_card(w, h):
@@ -2943,28 +2959,6 @@ def _yt_day(w, h):
         human.pause(1.5, 2)
         return False
     return True
-
-
-def _yt_lifetime(w, h):
-    """«Обзор» YouTube Studio → карточка «Просмотры» → «Все время». True — выбрано."""
-    if not _yt_views_card(w, h):
-        return False
-    for _ in range(5):
-        nodes = ui.dump(retries=2, tolerant=True)
-        chips = [n for n in nodes or [] if n.bounds[1] < h * 0.25
-                 and (YT_CHIP.match(_label(n)) or YT_LIFETIME.search(_label(n)))]
-        if not chips:
-            return False                               # не та карточка
-        hit = next((n for n in chips if YT_LIFETIME.search(_label(n))
-                    and n.bounds[2] - n.bounds[0] > w * 0.08), None)
-        if hit is not None:
-            ui.tap_node(_clickable_at(nodes, hit))
-            human.pause(4, 5)
-            return True
-        y = _center(chips[0])[1]
-        adb.shell(f"input swipe {int(w * 0.85)} {y} {int(w * 0.15)} {y} 350", check=False)
-        human.pause(1, 1.4)
-    return False
 
 
 # Месяцы в чипах «Просмотров»: «Окт.», «Сент.» (живьём 29.10), по-английски
@@ -3081,9 +3075,12 @@ def _shot_youtube_studio(folder, w, h, days):
     human.pause(2, 3)
     note, period = "последние 28 дней", "за 28 дней"         # period — для цифр текстом
     if days == ALL_TIME:
-        note = ("за всё время (просмотры и самое популярное)" if _yt_lifetime(w, h)
-                else "«за всё время» выбрать не вышло — 28 дней")
-        period = "за всё время" if note.startswith("за всё") else period
+        # «Просто за год считать как за всё время» (2026-12-01): у TikTok
+        # дольше года нет — и у YouTube год, чтобы числа были сравнимы.
+        if _yt_chip(w, h, lambda label: label.strip().startswith("365")):
+            note, period = "последние 365 дней", "за 365 дней"
+        else:
+            note = "«365 дней» выбрать не вышло — 28 дней"
     elif days == 1:
         if _yt_day(w, h):
             note = ("за вчера: просмотры за последний посчитанный день — число и дата в "
@@ -3375,7 +3372,8 @@ def _ig_period(days, w, h):
         most, node = max(presets, key=lambda p: p[0])
         ui.tap_node(_clickable_at(nodes, node))
         human.pause(5, 6)
-        return f"последние {most} дней — дольше статистика Instagram не показывает; всё время — на плитках профиля"
+        IG_PICKED["days"] = most
+        return f"последние {most} дней — года статистика Instagram не показывает"
     want = IG_CUSTOM if days else IG_MONTH
     option = next((n for n in nodes or [] if want.search(_label(n))
                    and n.bounds[1] > drop.bounds[3]), None)
@@ -3524,7 +3522,12 @@ def _shot_instagram(folder, w, h, days=None):
     if path and insights:
         span = IG_PICKED.get("span")
         when = _span(*span) if span else ""
-        if not span and days:
+        if days == ALL_TIME and IG_PICKED.get("days"):
+            # За год — самый длинный период Instagram (90 дней): так и в клетке.
+            when = f"{IG_PICKED['days']} дней"
+            if IG_PICKED["days"] < 365:
+                _note(folder, "instagram_how", "года Instagram не показывает")
+        elif not span and days:
             why = IG_PICKED.get("why", "")
             when = (f"{IG_PICKED.get('shown') or 'обычный период'}, а не {PERIOD_WORDS[days]}"
                     + (f": {why}" if why else ""))
@@ -3825,6 +3828,9 @@ def _fb_dashboard(folder, w, h, days):
         # она и есть наша неделя. Календарного месяца у Facebook нет совсем:
         # за месяц — его «28 дней», даты в клетке это и говорят.
         views, when = _num(value.text), _span(first, last) if first and last else picked
+        if days == ALL_TIME and first and last:
+            when = f"{(last - first).days + 1} дней"          # его 90 дней — «90 дн.» в клетке
+            _note(folder, "facebook_how", "года Facebook не показывает")
         if days == "month" and first and last and (first, last) != report_span(days):
             _note(folder, "facebook_how", "календарного месяца у Facebook нет — его последние 28 дней")
     elif not days and value is not None:
@@ -4177,6 +4183,7 @@ def _shot_threads(folder, w, h, days=None):
         note = f"за последние {shown} дней" + ("" if exact else " — календарного месяца Threads не даёт")
     elif days == ALL_TIME:
         note = f"за последние {shown} дней — дольше Threads не показывает"
+        _note(folder, "threads_how", "года Threads не показывает")
     else:
         note = f"за последние {shown} дней"
     _note(folder, "threads", note)

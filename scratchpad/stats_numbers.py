@@ -237,6 +237,15 @@ os.utime(os.path.join(mixed, "youtube.png"), (dt.datetime(2026, 12, 1, 18, 22).t
 table = accstats.numbers_table(mixed, "📊 Неделя")
 say("| YouTube   | 72 745 | 24-30.11 |" in table and "по вчера" not in table,
     "YouTube «7 дней» — те же даты, что у Instagram, без пояснения: " + table)
+# За год (живьём 01.12): TikTok и YouTube — 365 дней, Instagram — его 90.
+year = folder_with({"instagram": ("2 503 473", "90 дней"), "tiktok": ("188K", "365 дней"),
+                    "youtube": ("1 013 716", "365 дней")})
+accstats._note(year, "instagram_how", "года Instagram не показывает")
+open(os.path.join(year, "youtube.png"), "wb").write(b"PNG")
+table = accstats.numbers_table(year, "📊 Год")
+say("| Instagram | 2 503 473 | 90 дн. |" in table and "| TikTok    |      188K | год    |" in table
+    and "| YouTube   | 1 013 716 | год    |" in table and "Instagram: года Instagram не показывает" in table
+    and "по вчера" not in table, "за год: «год» и «90 дн.» в клетках, пометка у Instagram: " + table)
 holes_t = accstats.numbers_table(holes, "📊 Вчера")
 say("| TikTok    |    нет | 29.10 |" in holes_t and "не снял: в меню профиля нет TikTok Studio" in holes_t,
     "не снятая сеть — «нет» и дата отчёта в ячейке, причина под таблицей")
