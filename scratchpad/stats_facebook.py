@@ -212,12 +212,25 @@ check("в шторке приветствия ничего не нажато", "
 check(f"за вчера — подпись точки графика: {said.get('facebook_views')} за {said.get('facebook_when')}",
       said.get("facebook_views") == "12" and said.get("facebook_when") == f"{yest:%d.%m}")
 check("сказано, что считает с включения режима", "профессионального режима" in said.get("facebook", ""))
+# 01.12 на втором ПК: с подсказки прочлось 56 125 за день при итоге периода
+# куда меньше — день больше всего периода быть не может: не берём.
+ANALYTICS[-1] = node((600, 836, 701, 957), desc=f"{mon}, 56,125")
+screens["now"] = PRO
+over_folder = os.path.join(tmp, "over")
+accstats._shot_facebook(over_folder, W, H, 1, vids)
+over = accstats._notes_in(over_folder)
+check(f"день больше итога за период на экране (57) — не взят: {over.get('facebook_views')!r}, "
+      f"{over.get('facebook_source')!r}",
+      over.get("facebook_views") != "56 125" and "ошибка чтения" in over.get("facebook_source", "")
+      and "56 125" in over.get("facebook_miss", ""))
 old_day = yest - dt.timedelta(days=3)
 ANALYTICS[-1] = node((600, 836, 701, 957), desc=f"{old_day:%b} {old_day.day}, 129")
+ANALYTICS[2] = node((78, 528, 102, 584), desc="570", text="570", selected=True)   # итог больше дня
 screens["now"] = PRO
 late_folder = os.path.join(tmp, "late")
 accstats._shot_facebook(late_folder, W, H, 1, vids)
 late = accstats._notes_in(late_folder)
+ANALYTICS[2] = node((78, 528, 102, 584), desc="57", text="57", selected=True)
 check("задержка Facebook: 129 за реальный день вместо прибавки между замерами",
       late.get("facebook_views") == "129" and late.get("facebook_when") == f"{old_day:%d.%m}"
       and late.get("facebook_end") == old_day.isoformat()

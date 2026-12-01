@@ -234,5 +234,29 @@ answers[0] = '{"день": 30, "месяц": 12, "просмотры": "5"}'
 got = accstats._th_day(day_dir, CHART, 1280, 2772, today=dt.date(2027, 1, 2))
 check("в начале января «30 декабря» — прошлого года", got and str(got[0]) == "2026-12-30")
 
+print("\n--- день больше, чем за все 7 дней на экране, — ошибка чтения (живьём 01.12: 7 342 при 22) ---")
+import json  # noqa: E402
+yest = dt.date.today() - dt.timedelta(days=1)
+CHART7 = CHART + [node(text="7 days", bounds=(1026, 510, 1169, 567))]
+
+
+def th_tap3(n):
+    if n.text == "View insights":
+        state["screen"] = CHART7
+
+
+accstats.ui.tap_node = th_tap3
+for told, want_views, want_when, bad in [("7 342", None, "7 дней", True), ("300", "300", f"{yest:%d.%m}", False)]:
+    answers[0] = json.dumps({"день": yest.day, "месяц": yest.month, "просмотры": told}, ensure_ascii=False)
+    state["screen"] = profile
+    f_day = os.path.join(tmp, "day_" + told.replace(" ", ""))
+    accstats._shot_threads(f_day, 1280, 2772, days=1)
+    said = accstats._notes_in(f_day)
+    views = said.get("threads_views")
+    check(f"модель прочла {told} (за 7 дней 1,416): в отчёт {views!r} за {said.get('threads_when')!r}; "
+          f"почему: {said.get('threads_daywhy')!r}",
+          (views != told if bad else views == want_views) and said.get("threads_when") == want_when
+          and ("ошибка чтения" in (said.get("threads_daywhy") or "")) == bad)
+
 print("\nИТОГ:", "всё зелёное" if ok else "ЕСТЬ ПАДЕНИЯ")
 sys.exit(0 if ok else 1)

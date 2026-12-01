@@ -1156,6 +1156,19 @@ def _yt_views(seen):
     return "", None
 
 
+def _day_over(day_views, total):
+    """Число за день больше итога за весь период на том же экране — значит,
+    модель прочла подсказку графика неверно (01.12 на втором ПК: Facebook
+    56 125 и Threads 7 342 за 30.11, а за 7 дней у Threads всего 22).
+    total — узел с итогом. Причина или "" — число похоже на правду."""
+    one = parse_count(day_views) if day_views else None
+    whole = parse_count(total.text) if total is not None else None
+    if one is None or whole is None or one <= whole:
+        return ""
+    return (f"с графика прочитано {day_views} — больше, чем за весь период на экране "
+            f"({total.text.strip()}): ошибка чтения, не беру")
+
+
 def _views_note(folder, name, views, when):
     """Запомнить просмотры сети и за что они (when — «28.10», «19.10–25.10», «28 дней»)."""
     if views:
@@ -1382,15 +1395,19 @@ def numbers_table(folder, head, nets=None):
     shown = [net for net, _, _ in rows] + [net for net, _ in failed + missed]
     taken = _taken_at(folder, shown)
     # «Для каждой соцсети дата в ячейке, чтобы было понятно» (2026-11-25):
-    # «7 дней» — это последние семь дней НА МОМЕНТ СНИМКА, так и пишем датами.
+    # «7 дней» — последние семь дней по вчера (последняя точка графика
+    # Threads — вчера: 01.12 подсказка была за 30.11), так и пишем датами.
+    # Совпали с общим периодом — пояснять нечего.
     table, periods = [], {}
+    dated = {_short_period(when)[0] for _, _, when in rows} | {_short_period(common)[0]}
     for net, views, when in rows:
         days = re.fullmatch(r"(?:последние\s+)?(\d+)\s*дн\w*", when.strip(), re.I)
         if days and taken:
-            last = taken.date()
+            last = taken.date() - dt.timedelta(days=1)
             first = last - dt.timedelta(days=int(days.group(1)) - 1)
             cell, rest = _short_period(f"{first:%d.%m}–{last:%d.%m}")
-            rest = f"последние {days.group(1)} дн. на момент снимка"
+            if cell not in dated:
+                rest = f"последние {days.group(1)} дн. по вчера"
         else:
             cell, rest = _short_period(when or common)
         table.append([TITLES[net], views, cell or "-"])
@@ -1556,20 +1573,26 @@ def _wide_band(test, low=0.7):
 # его просмотры с самого начала.
 ALL_TIME = -1
 # «Каждый день стата за вчера, каждую неделю за прошедшую неделю и каждый
-# месяц за прошедший месяц» (2026-10-29): «week» — прошлая неделя с
-# понедельника по воскресенье, «month» — прошлый календарный месяц.
-PERIOD_WORDS = {1: "вчера", 2: "2 дня", ALL_TIME: "всё время", "week": "прошлую неделю",
+# месяц за прошедший месяц» (2026-10-29): «month» — прошлый календарный месяц.
+# «week» — последние 7 дней по вчера (2026-12-01: «за неделю» во вторник, а
+# Facebook, Threads и YouTube Studio другой недели, кроме «последних 7 дней»,
+# не умеют). В понедельник это и есть прошлая неделя пн–вс — её снимает
+# плановый отчёт (`_plan_day`).
+PERIOD_WORDS = {1: "вчера", 2: "2 дня", ALL_TIME: "всё время", "week": "неделю",
                 "month": "прошлый месяц"}
 MONTH_NAMES = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август",
                "сентябрь", "октябрь", "ноябрь", "декабрь")
+# «Сегодня» для периодов на время планового отчёта: догоняющий отчёт за неделю
+# во вторник снимает ту же неделю пн–вс, что и в понедельник.
+SPAN_TODAY = None
 
 
 def report_span(kind, today=None):
-    """(первый, последний) день периода: «day» — вчера, «week» — прошлая
-    неделя пн–вс, «month» — прошлый месяц."""
-    today = today or dt.date.today()
+    """(первый, последний) день периода: «day» — вчера, «week» — 7 дней по
+    вчера, «month» — прошлый месяц."""
+    today = today or SPAN_TODAY or dt.date.today()
     if kind == "week":
-        last = today - dt.timedelta(days=today.weekday() + 1)
+        last = today - dt.timedelta(days=1)
         return last - dt.timedelta(days=6), last
     if kind == "month":
         last = today.replace(day=1) - dt.timedelta(days=1)
@@ -2058,6 +2081,17 @@ def _tt_period(days, w, h, blind=False):
     return _tt_range_text(ui.dump(retries=2, tolerant=True), h)
 
 
+def _tt_want(days):
+    """Какой период нужен от TikTok. Неделя по вчера — на день раньше:
+    вчерашний день TikTok ещё не посчитал (последний у него — позавчера), и
+    7 его дней — по позавчера (01.12: 23–29.11). Неделя, что кончилась раньше
+    (плановый отчёт пн–вс, TikTok-часть назавтра), и месяц — как есть."""
+    first, last = report_span(days)
+    if days == "week" and last >= dt.date.today() - dt.timedelta(days=1):
+        return first - dt.timedelta(days=1), last - dt.timedelta(days=1)
+    return first, last
+
+
 def _tt_span(days, w, h, blind=False):
     """Неделя или месяц в TikTok Studio. Подпись периода или None.
 
@@ -2065,7 +2099,7 @@ def _tt_span(days, w, h, blind=False):
     24 окт» (живьём 29.10; так же и с одним днём). Поэтому выбираем на день
     позже и сверяем подпись; сдвига нет — выбираем ещё раз, как есть.
     Выбрать можно самое позднее вчера."""
-    first, last = report_span(days)
+    first, last = _tt_want(days)
     yesterday = dt.date.today() - dt.timedelta(days=1)
     text = None
     for shift in (1, 0):
@@ -2776,7 +2810,7 @@ def _shot_tiktok(folder, w, h, days=None):
             note = _day_note(folder, "tiktok", _day_of(picked), picked,
                              "TikTok Studio считает с отставанием, вчерашнего дня у него ещё нет")
         elif days in ("week", "month"):
-            note = _range_note(folder, "tiktok", report_span(days), _range_of(picked),
+            note = _range_note(folder, "tiktok", _tt_want(days), _range_of(picked),
                                "последние дни TikTok Studio ещё не посчитал")
         else:
             note = f"за {picked or PERIOD_WORDS[days]}"
@@ -2954,11 +2988,15 @@ def _yt_chip(w, h, test):
         if hit is not None:
             ui.tap_node(_clickable_at(nodes, hit))
             human.pause(3, 4)
-            # График за 7 дней на Redmi не рисуется совсем (живьём 28–29.10,
-            # ждал 30 с) — тогда снимаем список видео без него.
+            # После выбора чипа Studio прокручивает страницу вниз: график и
+            # итог «Просмотры» — за верхним краем, на снимке только список
+            # видео, и числа за неделю и месяц не было никогда (думали — «не
+            # рисуется»; живьём 01.12 вверх страницы — 72 745 за 7 дней и
+            # 831 380 за ноябрь). Поэтому — вверх, пока график не на месте.
             for _ in range(4):
                 if _yt_chart(ui.dump(retries=2, tolerant=True), w, h) is not None:
                     break
+                adb.shell(f"input swipe {w // 2} {int(h * 0.35)} {w // 2} {int(h * 0.85)} 300", check=False)
                 time.sleep(1.5)
             return True
         if not chips:
@@ -3055,7 +3093,7 @@ def _shot_youtube_studio(folder, w, h, days):
             note = "за вчера выбрать не вышло — 28 дней"
     elif days == "week":
         if _yt_chip(w, h, YT_WEEK.match):
-            note = "последние 7 дней — выбрать неделю YouTube Studio не даёт; лучшие видео за них"
+            note = "последние 7 дней; лучшие видео за них"
             period = "за 7 дней"
         else:
             note = "«7 дней» выбрать не вышло — 28 дней"
@@ -3063,7 +3101,7 @@ def _shot_youtube_studio(folder, w, h, days):
         first, _ = report_span("month")
         name = f"{MONTH_NAMES[first.month - 1]} {first.year}"
         if _yt_chip(w, h, lambda label: label.lower().startswith(YT_MONTHS[first.month])):
-            note = period = f"за {name}"
+            note, period = f"за {name}", "за " + _span(*report_span("month"))   # даты — в клетку
             _note(folder, "youtube_end", "chip")
         else:
             note = f"за {name} выбрать не вышло — 28 дней"
@@ -3767,6 +3805,12 @@ def _fb_dashboard(folder, w, h, days):
     span = FB_SPAN.search(picked)
     views, when = "", ""
     if days == 1:
+        why = _day_over(shown, value)
+        if why:
+            _note(folder, "facebook_miss", why)
+            was = _notes_in(folder).get("facebook_source") or ""
+            _note(folder, "facebook_source", f"{was}; за день {why}" if was else why)
+            shown = ""
         # Facebook может показывать данные с задержкой. Сохраняем настоящий
         # день точки, не заменяя его незаметно прибавкой по плиткам профиля.
         if day is not None and day <= yesterday and shown:
@@ -3776,10 +3820,13 @@ def _fb_dashboard(folder, w, h, days):
                   if day < yesterday else "")
     elif days in ("week", "month", ALL_TIME) and value is not None and span:
         first, last = _day_of(span.group(1)), _day_of(span.group(2))
-        # Месяц календарный, а у Facebook только «последние 28 дней» — такое
-        # число не за тот период: остаётся подсчёт по снимкам.
-        if days == ALL_TIME or (first, last) == report_span(days):
-            views, when = _num(value.text), _span(first, last) if first and last else picked
+        # Число самого Facebook за его период, с его датами (2026-12-01: вместо
+        # прикидки по рилсам — «81 за неделю»). Неделя — его «7 дней» по вчера,
+        # она и есть наша неделя. Календарного месяца у Facebook нет совсем:
+        # за месяц — его «28 дней», даты в клетке это и говорят.
+        views, when = _num(value.text), _span(first, last) if first and last else picked
+        if days == "month" and first and last and (first, last) != report_span(days):
+            _note(folder, "facebook_how", "календарного месяца у Facebook нет — его последние 28 дней")
     elif not days and value is not None:
         views, when = _num(value.text), "последние 28 дней"
     if views:
@@ -4094,6 +4141,11 @@ def _shot_threads(folder, w, h, days=None):
     nodes, label = _fb_wait(lambda n: _label(n) in TH_VIEWS, 8)
     if days == 1:
         got = _th_day(folder, nodes, w, h)
+        why = _day_over(got[1], _value_below(nodes, label) if label is not None else None) \
+            if got is not None else ""
+        if why:
+            _note(folder, "threads_daywhy", why)
+            got = None                              # дальше — итог за 7 дней, как без подсказки
         if got is not None:
             when, views, path = got
             yesterday = dt.date.today() - dt.timedelta(days=1)
@@ -4117,9 +4169,12 @@ def _shot_threads(folder, w, h, days=None):
         note = f"за последние {shown} дней — выбрать {want} дней не вышло"
     elif days == 1:
         note = (f"за последние {shown} дней — число за день с графика прочитать не вышло")
-    elif days in ("week", "month"):
-        note = (f"за последние {shown} дней — выбрать "
-                + ("прошлую неделю" if days == "week" else "прошлый месяц") + " Threads не даёт")
+    elif days == "week":
+        note = f"за последние {shown} дней"
+    elif days == "month":
+        y = dt.date.today() - dt.timedelta(days=1)
+        exact = (y - dt.timedelta(days=shown - 1), y) == report_span("month")   # 30 дней = месяц
+        note = f"за последние {shown} дней" + ("" if exact else " — календарного месяца Threads не даёт")
     elif days == ALL_TIME:
         note = f"за последние {shown} дней — дольше Threads не показывает"
     else:
@@ -4647,6 +4702,13 @@ def answered(days, today=None):
         _report_log(kind, first, "main sent")
 
 
+def _plan_day(kind, today):
+    """«Сегодня» планового отчёта: для недели — понедельник этой недели (тогда
+    7 дней по вчера — ровно прошлая неделя пн–вс, и во вторник догоняется та
+    же неделя, а не новая каждый день), для остальных — сегодня."""
+    return today - dt.timedelta(days=today.weekday()) if kind == "week" else today
+
+
 def reports_due(now=None):
     """Какие отчёты пора снимать: [(вид, часть)] по порядку — день, неделя, месяц."""
     import telegram_bot
@@ -4664,7 +4726,7 @@ def reports_due(now=None):
     for kind in REPORT_KINDS:
         if kind not in wanted:
             continue
-        first, last = report_span(kind, now.date())
+        first, last = report_span(kind, _plan_day(kind, now.date()))
         late = (now.date() - last).days
         if kind != "day" and late > CATCH_UP_DAYS:
             continue
@@ -4701,7 +4763,7 @@ def report_run(kind, part="main", log=None):
     import telegram_bot
 
     now = dt.datetime.now()
-    first, last = report_span(kind, now.date())
+    first, last = report_span(kind, _plan_day(kind, now.date()))
     folder = report_dir(kind, first)
     events = _report_events(kind, first)
     fresh = not any(what == part + " try" for _, what in events)
@@ -4719,8 +4781,13 @@ def report_run(kind, part="main", log=None):
     for net in todo:                                  # прошлая отметка — не в счёт
         _note(folder, SHOT_FILES[net] + "_end", "")
     days = 1 if kind == "day" else kind
-    out = _collect_all(todo, log, days=days, folder=folder, fresh=fresh and part == "main",
-                       full=False) if todo else {}
+    global SPAN_TODAY
+    SPAN_TODAY = _plan_day(kind, now.date())        # сети снимают тот же период
+    try:
+        out = _collect_all(todo, log, days=days, folder=folder, fresh=fresh and part == "main",
+                           full=False) if todo else {}
+    finally:
+        SPAN_TODAY = None
     if abort.requested():
         # Остановили посреди съёмки — недоснятый отчёт не шлём: доснимется
         # следующей попыткой (снятое лежит в его папке).

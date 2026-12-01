@@ -218,8 +218,25 @@ week7 = folder_with({"instagram": ("950", "02.11–08.11"), "youtube": ("71", "7
 open(os.path.join(week7, "youtube.png"), "wb").write(b"\x89PNG")
 os.utime(os.path.join(week7, "youtube.png"), (dt.datetime(2026, 11, 12, 9, 6).timestamp(),) * 2)
 table = accstats.numbers_table(week7, "📊 Неделя")
-say("| 02-08.11 |" in table and "| 06-12.11 |" in table and "последние 7 дн. на момент снимка" in table,
-    "«7 дней» — датами от момента снимка, с пояснением под таблицей")
+say("| 02-08.11 |" in table and "| 05-11.11 |" in table and "последние 7 дн. по вчера" in table,
+    "«7 дней» — датами по вчера от снимка, с пояснением под таблицей (период не общий)")
+# 01.12: Threads «7 дней» — те же 24–30.11, что и у остальных: пояснять нечего.
+same7 = folder_with({"instagram": ("2 258", "24.11–30.11"), "facebook": ("1 960", "24.11–30.11"),
+                     "threads": ("22", "7 дней")})
+open(os.path.join(same7, "threads.png"), "wb").write(b"PNG")
+os.utime(os.path.join(same7, "threads.png"), (dt.datetime(2026, 12, 1, 17, 6).timestamp(),) * 2)
+table = accstats.numbers_table(same7, "📊 Неделя")
+say("| Threads   |     22 | 24-30.11 |" in table and "по вчера" not in table and "момент снимка" not in table,
+    "Threads «7 дней» = неделя по вчера — та же клетка, без пояснения: " + table)
+# Живьём 01.12: Instagram 24–30.11, TikTok 23–29.11, YouTube «7 дней» — общего
+# периода нет, но клетка YouTube та же, что у Instagram: пояснять нечего.
+mixed = folder_with({"instagram": ("93 747", "24.11–30.11"), "tiktok": ("111K", "23.11–29.11"),
+                     "youtube": ("72 745", "7 дней")})
+open(os.path.join(mixed, "youtube.png"), "wb").write(b"PNG")
+os.utime(os.path.join(mixed, "youtube.png"), (dt.datetime(2026, 12, 1, 18, 22).timestamp(),) * 2)
+table = accstats.numbers_table(mixed, "📊 Неделя")
+say("| YouTube   | 72 745 | 24-30.11 |" in table and "по вчера" not in table,
+    "YouTube «7 дней» — те же даты, что у Instagram, без пояснения: " + table)
 holes_t = accstats.numbers_table(holes, "📊 Вчера")
 say("| TikTok    |    нет | 29.10 |" in holes_t and "не снял: в меню профиля нет TikTok Studio" in holes_t,
     "не снятая сеть — «нет» и дата отчёта в ячейке, причина под таблицей")
