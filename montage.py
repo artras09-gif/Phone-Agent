@@ -1130,9 +1130,11 @@ def _head_rest(title, caption):
     return "", caption
 
 
-def remember(tpl_id, kind, title, caption="", theme="", what=""):
+def remember(tpl_id, kind, title, caption="", theme="", what="", own=""):
     """Записать принятое (`kind`="accepted") или отвергнутое ("rejected").
     `what`="caption" — не зашло только описание (заголовок к нему был хорош).
+    `own`="title"/"caption" — это человек написал сам (кнопка «✍️»): для модели
+    самый сильный образец.
 
     Та же запись в другом списке убирается: последнее слово человека. «Та
     же» — тот же заголовок и то же описание (или у одной из них описания нет):
@@ -1145,6 +1147,8 @@ def remember(tpl_id, kind, title, caption="", theme="", what=""):
              "at": time.strftime("%Y-%m-%d")}
     if what:
         entry["what"] = what
+    if own:
+        entry["own"] = own
     key, text = _key(head), " ".join(entry["caption"].split())
 
     def same(e):
@@ -1196,10 +1200,18 @@ def _taste(mem):
                     else f"{text} — {caption}")
         if e.get("theme"):
             text += f" (ролик: {e['theme']})"
+        if e.get("own"):
+            text += (" — ЗАГОЛОВОК НАПИСАЛ САМ ЧЕЛОВЕК" if e["own"] == "title"
+                     else " — ОПИСАНИЕ НАПИСАЛ САМ ЧЕЛОВЕК") + ": так он хочет, это главный ориентир"
         return text
 
     lines = []
-    good, bad = mem["accepted"][-MEMORY_SHOW:], mem["rejected"][-MEMORY_SHOW:]
+    # Написанное самим человеком — в ориентир первым делом, даже если после
+    # него одобрено ещё много; остальное принятое — на оставшиеся места.
+    acc = mem["accepted"]
+    own = [e for e in acc if e.get("own")][-MEMORY_SHOW:]
+    rest = [e for e in acc if not e.get("own")][-(MEMORY_SHOW - len(own)):] if len(own) < MEMORY_SHOW else []
+    good, bad = [e for e in acc if e in own or e in rest], mem["rejected"][-MEMORY_SHOW:]
     if good:
         lines.append("Что человек принял раньше — ориентир по вкусу и подходу (не копируй "
                      "их фразы и образы, ролик сейчас другой):")
@@ -1494,8 +1506,132 @@ def _buttons(task_id):
 
     rows = [[button("✅ Одобрить", ":ok")],
             [button("🔄 Заголовок", ":t"), button("🔄 Описание", ":c")],
+            [button("✍️ Свой заголовок", ":mt"), button("✍️ Своё описание", ":mc")],
             [button("🔄 Всё заново")]]
     return json.dumps({"inline_keyboard": rows}, ensure_ascii=False)
+
+
+# Свой текст человека (просьба 2026-12-01: «дай возможность свои описания и
+# заголовки ставить, если меня совершенно не устраивает, что написал дипсик, и
+# в память ему это вбивать»). «✍️» под «готово» — и следующее сообщение того,
+# кто нажал, в теме «Монтаж» (без ссылки и видео — это новый заказ) — его
+# заголовок или описание. {(чат, человек): (заказ, "title"|"caption", когда, «готово»)}.
+_OWN = {}
+OWN_WAIT_SEC = 15 * 60
+OWN_ASK = {
+    "title": "✍️ #{id}: напиши свой заголовок одним сообщением (ответом на это) — перемонтирую "
+             "с ним, описание оставлю. Строку на видео можно разделить знаком |.",
+    "caption": "✍️ #{id}: напиши своё описание одним сообщением (ответом на это) — поставлю его "
+               "подписью к видео в запасах как есть, заголовок оставлю.",
+}
+OWN_TAGS = 30          # хэштеги в своём описании человека — его выбор, не правило шаблона
+
+
+def _drop_own(task_id):
+    for key in [k for k, v in _OWN.items() if v[0] == task_id]:
+        _OWN.pop(key, None)
+
+
+def take_own(chat_id, sender, text):
+    """Ответ на «✍️ Свой заголовок / Своё описание». True — сообщение было им."""
+    key = (str(chat_id), str(sender or ""))
+    waiting = _OWN.get(key)
+    if not waiting or not str(text or "").strip():
+        return False
+    task_id, kind, asked, done_msg = waiting
+    row = jobs.montage_get(task_id)
+    if time.time() - asked > OWN_WAIT_SEC or not row or row["status"] != "done" or not row["stock_msg"]:
+        _OWN.pop(key, None)              # передумал, пишет уже о другом — или заказ ушёл дальше
+        return False
+    say = _say_to(row["chat"], row["thread"])
+    try:
+        done = (_own_title if kind == "title" else _own_caption)(row, str(text).strip(), say)
+    except Exception as e:                           # шаблон удалили, сеть — сказать, не молчать
+        say(f"✍️ #{task_id}: не вышло — {type(e).__name__}: {e}")
+        done = True
+    if done:
+        _OWN.pop(key, None)
+        import telegram_bot as tb
+
+        tb._call("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": done_msg,
+                                            "reply_markup": json.dumps({"inline_keyboard": []})},
+                 timeout=20)
+    return True
+
+
+def _own_title(row, text, say):
+    """Свой заголовок: в память (принято — с пометкой, что написал человек;
+    прежний — в отвергнутое) и перемонтаж с ним без модели, описание то же.
+    False — заголовок не годится, ждём другой."""
+    tpl = load_template(row["tpl"] or None)
+    font = Font.get(os.path.join(tpl["dir"], tpl["title"]["font"]))
+    if not _clean_title(text, font):
+        say(f"✍️ #{row['id']}: в заголовке не осталось букв, которые есть в шрифте видео — "
+            "напиши его ещё раз, словами.")
+        return False
+    if row["tpl"]:
+        try:
+            remember(row["tpl"], "rejected", _post_parts(row["title"], row["caption"])[0],
+                     theme=row["theme"])
+            remember(row["tpl"], "accepted", text, _head_rest(row["title"], row["caption"])[1],
+                     row["theme"], own="title")
+        except OSError as e:
+            print(f"[монтаж] память шаблона: {e}", flush=True)
+    jobs.montage_set(row["id"], status="queued", pick=text, redo="own", error="")
+    say(f"🔄 #{row['id']}: перемонтирую с твоим заголовком «{_plain(text)}» — описание оставлю, "
+        "прежнее видео в запасах заменю. Запомнил его как образец.")
+    _QUEUE.put(row["id"])
+    start()
+    return True
+
+
+def _own_caption(row, text, say):
+    """Своё описание: подписью к тому же видео в запасах сразу, без модели и
+    перемонтажа; первая строка поста (заголовок) — как была. В память —
+    принятым с пометкой «написал человек», прежнее — в отвергнутое.
+    False — не поставилось (длинно или Telegram не дал), ждём другое."""
+    import postspec
+    import telegram_bot as tb
+
+    stock = tb.shelf_home("stock")
+    if not stock:
+        say("«Запасы» не назначены — некуда ставить описание.")
+        return False
+    head, _ = _head_rest(row["title"], row["caption"])
+    limit = postspec.LIMITS["threads"]
+    caption = _clean_caption(text, 10 ** 6, head=head, max_tags=OWN_TAGS)
+    if _utf16(caption) > limit:
+        say(f"✍️ #{row['id']}: длинновато — вместе с заголовком {_utf16(caption)} знаков, а в пост "
+            f"влезает {limit} (столько берёт Threads). Сократи и пришли ещё раз.")
+        return False
+    res = tb._call("editMessageCaption", {"chat_id": stock[0], "message_id": row["stock_msg"],
+                                          "caption": caption}, timeout=30)
+    if not res.get("ok"):
+        say(f"✍️ #{row['id']}: подпись у видео в «{stock[2]}» не поменял (Telegram: {tb._why(res)}) — "
+            "может, его уже опубликовали или удалили.")
+        return True                       # ждать нечего: видео нет
+    if row["tpl"]:
+        try:
+            remember(row["tpl"], "rejected", row["title"], row["caption"], row["theme"], what="caption")
+            remember(row["tpl"], "accepted", row["title"], caption, row["theme"], own="caption")
+        except OSError as e:
+            print(f"[монтаж] память шаблона: {e}", flush=True)
+    jobs.montage_set(row["id"], caption=caption)
+    _say_buttons(row, f"✅ #{row['id']}: описание у видео в «{stock[2]}» — твоё, ролик тот же. "
+                      "Запомнил его как образец.", _buttons(row["id"]))
+    return True
+
+
+def _own_texts(tpl, title, rest, row):
+    """Тексты к перемонтажу со своим заголовком человека — без модели:
+    заголовок на видео и первой строкой поста — его, описание — прежнее."""
+    import postspec
+
+    font = Font.get(os.path.join(tpl["dir"], tpl["title"]["font"]))
+    head = _clean_title(title, font, upper=bool(tpl["texts"].get("post_title_upper")))
+    caption = _clean_caption(rest, postspec.LIMITS["threads"], head=head, max_tags=OWN_TAGS)
+    return {"title": _clean_title(title, font), "caption": caption, "variants": [],
+            "title_ru": "", "caption_ru": "", "theme": row["theme"] or "", "facts": row["facts"] or ""}
 
 
 def _stored_variants(row):
@@ -1512,11 +1648,13 @@ def _say_buttons(row, text, markup):
     tb.send(text, preview=False, chat_id=row["chat"], thread=topic, markup=markup)
 
 
-def on_button(data, chat_id, message_id):
+def on_button(data, chat_id, message_id, sender=""):
     """Кнопка под «✅ готово». «Одобрить» — заголовок и описание в принятое
     памяти шаблона; «Заголовок», «Описание», «Всё заново» — не зашедшее в
     отвергнутое и переделка: видео в запасах заменяется новым, а новое
-    описание встаёт подписью к тому же видео. Возвращает всплывающую подсказку."""
+    описание встаёт подписью к тому же видео. «✍️ Свой заголовок / Своё
+    описание» — ждём текст от нажавшего (`take_own`). Возвращает всплывающую
+    подсказку."""
     import telegram_bot as tb
 
     try:
@@ -1525,7 +1663,7 @@ def on_button(data, chat_id, message_id):
         code = parts[2] if len(parts) > 2 else ""
     except (IndexError, ValueError):
         return "не понял кнопку"
-    if code not in ("", "ok", "t", "c") and not code.isdigit():
+    if code not in ("", "ok", "t", "c", "mt", "mc") and not code.isdigit():
         return "не понял кнопку"
     row = jobs.montage_get(task_id)
     if not row or str(row["chat"]) != str(chat_id):
@@ -1534,6 +1672,13 @@ def on_button(data, chat_id, message_id):
         return "уже переделываю — пришлю, как будет готово"
     if row["status"] != "done" or not row["stock_msg"]:
         return "этот ролик не смонтирован — пришли ссылку ещё раз"
+    _drop_own(task_id)                               # другая кнопка — свой текст уже не ждём
+    if code in ("mt", "mc"):
+        kind = "title" if code == "mt" else "caption"
+        _OWN[(str(chat_id), str(sender or ""))] = (task_id, kind, time.time(), message_id)
+        _say_to(row["chat"], row["thread"])(OWN_ASK[kind].format(id=task_id))
+        return "жду твой заголовок одним сообщением" if kind == "title" else \
+            "жду твоё описание одним сообщением"
     title = ""
     if code.isdigit():
         variants = _stored_variants(row)
@@ -1606,7 +1751,10 @@ def _make(row, work, say):
     tpl = load_template(tb.montage_templates()["montage_template"] or None)
     # Переделка кнопкой: что именно. Новое описание при сохранённом разборе
     # ролика — без скачивания и перемонтажа, подписью к тому же видео.
-    redo = (row["redo"] or "all") if row["stock_msg"] and not row["pick"] else ""
+    # «✍️ Свой заголовок»: как «🔄 Заголовок» (описание и прошлый разбор — те
+    # же), только заголовок — человека, и модель не нужна.
+    own = bool(row["pick"]) and row["redo"] == "own"
+    redo = "title" if own else (row["redo"] or "all") if row["stock_msg"] and not row["pick"] else ""
     if redo == "caption" and row["facts"]:
         return _recaption(row, stock, tpl)
     tools = linkfetch.ffmpeg_tools()
@@ -1643,9 +1791,12 @@ def _make(row, work, say):
         raise MontageError(f"скачалось не видео: {why}")
 
     meta = probe(path, tools[1], tools[0])
-    board = b"" if facts else storyboard(path, tools[0], meta)
-    texts = write_texts(tpl, source, author, board, user_title, rejected, redo=redo or "all",
-                        facts=facts, keep=keep)
+    board = b"" if facts or own else storyboard(path, tools[0], meta)
+    if own:
+        texts = _own_texts(tpl, row["pick"], keep, row)
+    else:
+        texts = write_texts(tpl, source, author, board, user_title, rejected, redo=redo or "all",
+                            facts=facts, keep=keep)
     title, caption = texts["title"], texts["caption"]
 
     # Где съёмка и где лицо по мнению модели — спрашивается, только если
@@ -1793,6 +1944,8 @@ def on_message(msg, text, chat_id, thread, sender, owner):
 
     urls = weblink.find_urls(text, msg.get("entities") or msg.get("caption_entities"))
     video = msg.get("video") or msg.get("document") or msg.get("animation")
+    if not urls and not video and take_own(chat_id, sender, text):
+        return                            # свой заголовок или описание после «✍️»
     if urls:
         note = weblink.strip_urls(text).strip()
         for url in urls[:MAX_LINKS]:

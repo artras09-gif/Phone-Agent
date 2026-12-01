@@ -2486,9 +2486,9 @@ def _command(text, addressed, chat_id, sender):
              f"/links — подборка (сама приходит: {when})\n"
              "/links 20 — последние 20, даже если уже присылал\n"
              "/status — что происходит\n"
-             "/stats — статистика всех сетей снимками экранов: за вчера, за 2 дня, за прошлую "
-             "неделю, за прошлый месяц, за всё время или как обычно (выбор кнопками; сразу — "
-             "/stats 1, /stats 2, /stats неделя, /stats месяц, /stats все). "
+             "/stats — статистика всех сетей снимками экранов: за вчера, за неделю, за "
+             "прошлый месяц или за год (выбор кнопками; сразу — "
+             "/stats 1, /stats неделя, /stats месяц, /stats год). "
              "В альбоме и плитки профилей — под каждым видео его просмотры\n"
              f"Сама присылаю{_daily_when()}: {REPORTS_TEXT}. "
              "Другое время — /stats каждый день 10:00, выключить — /stats каждый день выкл\n"
@@ -2617,13 +2617,13 @@ def stats_days(text):
 
 
 def _stats_markup():
+    # «За 2 дня» и «Как обычно» убраны (2026-12-01: «нужно убрать»); старые
+    # кнопки s:2 и s:0 под прежними сообщениями работают и дальше.
     return json.dumps({"inline_keyboard": [
         [{"text": "За вчера", "callback_data": "s:1"},
-         {"text": "За 2 дня", "callback_data": "s:2"}],
-        [{"text": "За неделю", "callback_data": "s:week"},
-         {"text": "За прошлый месяц", "callback_data": "s:month"}],
-        [{"text": "За год", "callback_data": "s:-1"}],
-        [{"text": "Как обычно (7–30 дней)", "callback_data": "s:0"}]]}, ensure_ascii=False)
+         {"text": "За неделю", "callback_data": "s:week"}],
+        [{"text": "За прошлый месяц", "callback_data": "s:month"},
+         {"text": "За год", "callback_data": "s:-1"}]]}, ensure_ascii=False)
 
 
 def _ask_stats_period():
@@ -3166,7 +3166,9 @@ def _handle_callback(cq):
         import montage
 
         _call("answerCallbackQuery", {"callback_query_id": cq.get("id", ""),
-                                      "text": montage.on_button(data, chat_id, message_id)},
+                                      "text": montage.on_button(
+                                          data, chat_id, message_id,
+                                          sender=str((cq.get("from") or {}).get("id", "")))},
               timeout=10)
         return
     home = role_home("posts")

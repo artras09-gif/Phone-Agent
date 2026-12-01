@@ -854,7 +854,7 @@ ask = last_text(GROUP, m, "за какой период")
 marks = json.loads(ask["reply_markup"]) if ask else {}
 datas = [b["callback_data"] for row in marks.get("inline_keyboard", []) for b in row]
 say(ask and str(ask.get("message_thread_id")) == str(STATS)
-    and datas == ["s:1", "s:2", "s:week", "s:month", "s:-1", "s:0"],
+    and datas == ["s:1", "s:week", "s:month", "s:-1"],
     f"/stats без периода — спрашивает кнопками в теме «Статистика»: {datas}")
 say(not snapped, "пока не выбрали — не снимает")
 press(ask, "s:1", FRIEND, chat=GROUP)

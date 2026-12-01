@@ -777,8 +777,8 @@ say("Otra idea" not in done and "По-русски:" in done and "Ким вст�
 keys = json.loads(next(m for t, m in marks if t == done))["inline_keyboard"]
 say([[(b["text"], b["callback_data"]) for b in row_] for row_ in keys]
     == [[("✅ Одобрить", "m:1:ok")], [("🔄 Заголовок", "m:1:t"), ("🔄 Описание", "m:1:c")],
-        [("🔄 Всё заново", "m:1")]],
-    f"под «готово» — «Одобрить», «Заголовок», «Описание», «Всё заново»: {keys}")
+        [("✍️ Свой заголовок", "m:1:mt"), ("✍️ Своё описание", "m:1:mc")], [("🔄 Всё заново", "m:1")]],
+    f"под «готово» — «Одобрить», «Заголовок», «Описание», «Свой…», «Всё заново»: {keys}")
 say(jobs.montage_get(1)["facts"] == "РАЗБОР-1" and jobs.montage_get(1)["theme"] == "встреча Кима и Путина",
     "разбор ролика сохранён в заказе — для нового описания без скачивания")
 say(looks[-2:] == [(0.0, 0.1, 1.0, 0.9), (0.3, 0.1, 0.5, 0.2)]
@@ -1018,6 +1018,113 @@ tid = jobs.montage_add(url="https://www.instagram.com/reel/NEW/", chat=GROUP, th
 montage.process(tid)
 say(jobs.montage_get(tid)["status"] == "failed" and any("Запасы» не назначены" in s for s in sent),
     "без запасов — честная ошибка, а не тишина")
+
+print("7д. Свой заголовок и своё описание (01.12: «если меня совершенно не устраивает, что написал дипсик»)")
+mem_snap = open(montage._memory_path("rusorama"), encoding="utf-8").read()
+telegram_bot.set_shelf(GROUP, "stock", STOCK, "Запасы")
+own_id = jobs.montage_add(url="https://www.instagram.com/reel/OWN/", chat=GROUP, thread=str(MONT))
+texts.clear()
+texts.update(next_title="KIM | Y PUTIN", next_caption="🧐 KIM Y PUTIN\n\nDescripción de DeepSeek.\n🤔 ¿Tú qué harías?")
+montage.process(own_id)
+first = jobs.montage_get(own_id)
+marks.clear()
+montage._say_buttons(first, "✅ тест", montage._buttons(own_id))
+say(f"m:{own_id}:mt" in (marks[-1][1] or "") and f"m:{own_id}:mc" in (marks[-1][1] or ""),
+    "под «готово» — «✍️ Свой заголовок» и «✍️ Своё описание»")
+
+sent.clear()
+note = press(f"m:{own_id}:mt")
+say(note.startswith("жду твой заголовок") and jobs.montage_get(own_id)["status"] == "done"
+    and any(s.startswith(f"✍️ #{own_id}: напиши свой заголовок") for s in sent)
+    and not [m for m, _ in api if m == "editMessageReplyMarkup"],
+    f"«✍️ Свой заголовок» — просит написать, заказ не трогает, кнопки на месте: {note}")
+sent.clear()
+telegram_bot._handle(msg(text="мне кажется, норм", **{"from": {"id": 43}}))
+say(jobs.montage_get(own_id)["status"] == "done" and not sent,
+    "сообщение другого человека в теме — не его заголовок, бот молчит")
+before_orders = len(jobs.montage_unfinished(GROUP))
+telegram_bot._handle(msg(text="https://www.instagram.com/reel/NEXT1/", entities=[]))
+say(len(jobs.montage_unfinished(GROUP)) == before_orders + 1 and jobs.montage_get(own_id)["status"] == "done",
+    "ссылка во время ожидания — новый заказ, а не заголовок")
+api.clear()
+sent.clear()
+telegram_bot._handle(msg(text="Mi título | propio"))
+row = jobs.montage_get(own_id)
+mem = montage.memory("rusorama")
+say(row["status"] == "queued" and row["pick"] == "Mi título | propio" and row["redo"] == "own",
+    f"свой заголовок — заказ на перемонтаж с ним: {row['pick']!r}, {row['redo']!r}")
+say(mem["accepted"][-1]["title"] == "Mi título propio" and mem["accepted"][-1].get("own") == "title"
+    and mem["accepted"][-1]["caption"] == "Descripción de DeepSeek.\n🤔 ¿Tú qué harías?"
+    and mem["rejected"][-1]["title"] == "🧐 Kim y putin",
+    f"память: свой заголовок — в принятое с пометкой, прежний — в отвергнутое: {mem['accepted'][-1]}")
+say("ЗАГОЛОВОК НАПИСАЛ САМ ЧЕЛОВЕК" in montage._taste(mem) and "Mi título propio" in montage._taste(mem),
+    "модель видит: этот заголовок написал сам человек")
+say(("editMessageReplyMarkup", 777) in [(m, p.get("message_id")) for m, p in api]
+    and any(f"перемонтирую с твоим заголовком «Mi título propio»" in s for s in sent),
+    "кнопки под прежним «готово» убраны, в теме — «перемонтирую с твоим заголовком»")
+texts.clear()
+renders.clear()
+api.clear()
+montage.process(own_id)
+row = jobs.montage_get(own_id)
+say(not texts, "модель не звали: ни заголовок, ни описание не писались заново")
+say(renders and renders[-1][0] == "MI TÍTULO | PROPIO" and row["title"] == "MI TÍTULO | PROPIO"
+    and row["caption"] == "MI TÍTULO PROPIO\n\nDescripción de DeepSeek.\n🤔 ¿Tú qué harías?"
+    and row["stock_msg"] not in (0, first["stock_msg"]),
+    f"перемонтировано с твоим заголовком, описание прежнее: {row['caption']!r}")
+sent.clear()
+telegram_bot._handle(msg(text="ещё один заголовок"))
+say(jobs.montage_get(own_id)["pick"] == "" and not sent, "ответ уже принят — следующее сообщение не заголовок")
+
+done_msg = 778
+api.clear()
+telegram_bot._handle_callback({"id": "cb", "data": f"m:{own_id}:mc", "from": {"id": 42},
+                               "message": {"message_id": done_msg, "chat": {"id": int(GROUP), "type": "supergroup"},
+                                           "message_thread_id": MONT, "is_topic_message": True}})
+sent.clear()
+telegram_bot._handle(msg(text="Muy largo. " * 60))
+say(any("длинновато" in s for s in sent) and jobs.montage_get(own_id)["caption"].endswith("harías?"),
+    "длинное описание — просит сократить, подпись не тронута, ждёт дальше")
+api.clear()
+sent.clear()
+marks.clear()
+telegram_bot._handle(msg(text="Mi descripción propia.\n¿Tú qué piensas? #extra"))
+row = jobs.montage_get(own_id)
+edits = [p for m, p in api if m == "editMessageCaption"]
+mem = montage.memory("rusorama")
+want = "MI TÍTULO PROPIO\n\nMi descripción propia.\n¿Tú qué piensas?\n\n#extra"
+say(edits == [{"chat_id": GROUP, "message_id": row["stock_msg"], "caption": want}] and row["caption"] == want,
+    f"своё описание — подписью к тому же видео как есть, заголовок прежний: {edits}")
+say(mem["accepted"][-1].get("own") == "caption" and mem["accepted"][-1]["caption"].startswith("Mi descripción propia")
+    and mem["rejected"][-1].get("what") == "caption",
+    "память: своё описание — в принятое с пометкой, прежнее — в отвергнутое")
+say(("editMessageReplyMarkup", done_msg) in [(m, p.get("message_id")) for m, p in api]
+    and marks and f"m:{own_id}:ok" in (marks[-1][1] or "") and "твоё" in marks[-1][0],
+    "кнопки под прежним «готово» убраны, новое сообщение — с кнопками")
+
+press(f"m:{own_id}:mt")
+press(f"m:{own_id}:ok")
+sent.clear()
+telegram_bot._handle(msg(text="Otro título"))
+say(jobs.montage_get(own_id)["pick"] == "" and not sent, "нажал другую кнопку — свой заголовок уже не ждём")
+press(f"m:{own_id}:mc")
+import time  # noqa: E402
+for k in montage._OWN:
+    montage._OWN[k] = montage._OWN[k][:2] + (time.time() - montage.OWN_WAIT_SEC - 1,) + montage._OWN[k][3:]
+caption_was = jobs.montage_get(own_id)["caption"]
+telegram_bot._handle(msg(text="Descripción tardía"))
+say(jobs.montage_get(own_id)["caption"] == caption_was and not montage._OWN,
+    "через 15 минут ответа уже не ждём")
+montage.remember("t3", "accepted", "Mío propio", "Mi texto", own="title")
+for i in range(8):
+    montage.remember("t3", "accepted", f"Normal {i}", f"Texto {i}")
+taste = montage._taste(montage.memory("t3"))
+say("Mío propio" in taste and "Normal 7" in taste and "Normal 3" not in taste
+    and taste.count("\n- ") + taste.startswith("- ") <= montage.MEMORY_SHOW + 1,
+    "написанное человеком модель видит всегда, даже после 8 одобренных; всего — 5 примеров")
+with open(montage._memory_path("rusorama"), "w", encoding="utf-8") as f:
+    f.write(mem_snap)
+telegram_bot.set_shelf(GROUP, "stock", None)
 
 print("7г. Память шаблона: о чём канал, принятое и отвергнутое")
 mem = montage.memory("rusorama")
