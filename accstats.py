@@ -1791,15 +1791,52 @@ def _tt_cells(w):
     return numbered
 
 
+def _tt_to_end(w):
+    """Календарь TikTok — к последнему месяцу. True — дошли до конца.
+
+    Живьём 01.12.2026: текущего месяца в календаре ещё не было (последний
+    день — 30 нояб.), и TikTok открыл его на декабре 2025-го, наполовину
+    свёрнутым: список месяцев в дереве 107 px высотой, у клеток перевёрнутые
+    рамки — ни одной даты не разобрать. Свайп, начатый внутри этой полосы,
+    разворачивает календарь; дальше листаем, пока экран не перестанет
+    меняться."""
+    last = None
+    for _ in range(18):
+        nodes = ui.dump(retries=2, tolerant=True) or []
+        sig = tuple(n.bounds for n in nodes)
+        if sig == last:
+            return True
+        last = sig
+        rv = max((n for n in nodes if n.cls.endswith("RecyclerView") and n.bounds[3] > n.bounds[1]),
+                 key=lambda n: (n.bounds[2] - n.bounds[0]) * (n.bounds[3] - n.bounds[1]), default=None)
+        if rv is None:
+            return False
+        top, bottom = rv.bounds[1], rv.bounds[3]
+        y1, y2 = ((top + bottom) // 2, 500) if bottom - top < 300 else (bottom - 80, top + 80)
+        adb.shell(f"input swipe {w // 2} {y1} {w // 2} {y2} 250", check=False)
+        human.pause(0.8, 1.0)
+    return False
+
+
 def _tt_pick_range(days, w):
     """В открытом календаре TikTok выбрать `days` последних дней и нажать
     «Обновить». True — выбрано."""
+    _tt_to_end(w)
     for back in (1, 2):              # конец — вчера; не выбирается — позавчера
         for k in (back + days - 1, back):     # начало, конец (день — дважды та же дата)
             cells, today = _tt_cells(w)      # после касания календарь сдвигается
-            if today is None or today - k < 0:
-                return False
-            ui.tap_node(cells[today - k])
+            if today is not None:
+                if today - k < 0:
+                    return False
+                hit = cells[today - k]
+            else:
+                # Сегодняшней клетки нет — 1-е число, календарь кончается
+                # вчерашним днём (01.12.2026). Клетку ищем по дате.
+                want = dt.date.today() - dt.timedelta(days=k)
+                hit = next((c for d, c in _tt_map(w) if d == want), None)
+                if hit is None:
+                    return False
+            ui.tap_node(hit)
             human.pause(1.0, 1.4)
         y = _wide_band(_tiktok_red)
         if y is not None and adb.current_app()[0] != SNAP_APPS["tiktok"]:
@@ -1898,6 +1935,7 @@ def _tt_map(w):
 def _tt_pick_dates(first, last, w):
     """В открытом календаре TikTok выбрать first..last, листая к нужному
     месяцу, и нажать «Обновить». True — нажато."""
+    _tt_to_end(w)
     for target in (first, last):
         for _ in range(8):
             seen = _tt_map(w)
@@ -3091,16 +3129,28 @@ def _ig_today(nodes, w):
     дереве, должен быть этим месяцем."""
     today = dt.date.today()
     seq = _ig_days(nodes, w)
-    now = max((i for i, (d, _) in enumerate(seq) if d == today.day), default=None)
-    if now is None:
-        return seq, None
     nums = _reading_order([n for n in nodes or [] if re.fullmatch(r"\d{1,2}", _label(n)) and _sized(n)])
-    y = nums[now].bounds[1]
-    heads = [n for n in nodes or [] if _sized(n) and n.bounds[3] <= y and MONTH_HEAD.search(_label(n))]
-    head = max(heads, key=lambda n: n.bounds[3], default=None)
-    if head is not None and not re.search(MONTH_WORDS[today.month], _label(head), re.I):
-        return seq, None
-    return seq, now
+
+    def head_over(i):
+        """Заголовок месяца над i-м числом или None."""
+        heads = [n for n in nodes or [] if _sized(n) and n.bounds[3] <= nums[i].bounds[1]
+                 and MONTH_HEAD.search(_label(n))]
+        return max(heads, key=lambda n: n.bounds[3], default=None)
+
+    now = max((i for i, (d, _) in enumerate(seq) if d == today.day), default=None)
+    if now is not None:
+        head = head_over(now)
+        if head is None or re.search(MONTH_WORDS[today.month], _label(head), re.I):
+            return seq, now
+    # 1-е число: этого месяца в календаре ещё нет, он кончается вчерашним
+    # днём (живьём 01.12.2026: окт. и нояб., последнее — 30). Тогда сегодня —
+    # сразу за последней клеткой, если над ней заголовок вчерашнего месяца.
+    yesterday = today - dt.timedelta(days=1)
+    if seq and seq[-1][0] == yesterday.day:
+        head = head_over(len(seq) - 1)
+        if head is not None and re.search(MONTH_WORDS[yesterday.month], _label(head), re.I):
+            return seq, len(seq)
+    return seq, None
 
 
 def _ig_describe(seq, now=0):
@@ -3174,8 +3224,7 @@ def _ig_pick_dates(first, last, w):
     today = dt.date.today()
     got = []
     for step, want in enumerate((first, last)):
-        seq = _ig_days(ui.dump(retries=2, tolerant=True), w)
-        now = max((i for i, (d, _) in enumerate(seq) if d == today.day), default=None)
+        seq, now = _ig_today(ui.dump(retries=2, tolerant=True), w)
         if now is None:
             return None
         live = [i for i, (_, cell) in enumerate(seq[:now]) if cell is not None]

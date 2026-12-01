@@ -417,6 +417,85 @@ say(got == (D(2026, 10, 19), D(2026, 10, 24)), f"25-е ещё серое — п�
 taps.clear()
 say(accstats._ig_pick_dates(D(2026, 8, 1), D(2026, 8, 31), W) is None and not taps, "августа на экране нет — не трогает")
 
+# --------------------------------------------------------- 1-е число
+print("\n--- 1-е число: этого месяца в календарях ещё нет (живьём 01.12.2026) ---")
+NOW[0] = dt.datetime(2026, 12, 1, 12, 0)
+
+
+def ig_oct_nov(heads=True):
+    """Как живой Instagram 01.12: октябрь и ноябрь, последнее — 30 нояб., декабря нет."""
+    xs = [67, 202, 338, 474, 610, 746, 882]
+    nodes = []
+
+    def month(name, head_y, first_col, ndays, top):
+        out = [N(name, b=(87, head_y, 405, head_y + 55))] if heads else []
+        col, y = first_col, top
+        for d in range(1, ndays + 1):
+            x = xs[col]
+            out += [N(b=(x, y, x + 132, y + 121), clickable=True), N(str(d), b=(x + 45, y + 43, x + 85, y + 89))]
+            col += 1
+            if col == 7:
+                col, y = 0, y + 121
+        return out
+    nodes += month("октября 2026", 442, 3, 31, 511)       # 1 окт. — четверг
+    nodes += month("ноября 2026", 1165, 6, 30, 1241)      # 1 нояб. — воскресенье
+    return nodes + [N("Применить", b=(789, 1973, 993, 2105), clickable=True)]
+
+
+def ig_nov(node):
+    seq = accstats._ig_days(ig_oct_nov(), W)
+    for i, (_, cell) in enumerate(seq):
+        if cell is not None and cell.bounds == node.bounds:
+            return D(2026, 12, 1) - dt.timedelta(days=len(seq) - i)
+
+
+ui.dump = lambda *a, **k: ig_oct_nov()
+taps.clear()
+got = accstats._ig_pick_range(1, W)
+say(got == (D(2026, 11, 30), D(2026, 11, 30)) and [ig_nov(t) for t in taps] == [D(2026, 11, 30)],
+    f"Instagram, вчера: касание по 30 нояб. — последнему в календаре: {got}")
+taps.clear()
+got = accstats._ig_pick_dates(D(2026, 11, 1), D(2026, 11, 30), W)
+say(got == (D(2026, 11, 1), D(2026, 11, 30)) and [ig_nov(t) for t in taps] == list(got),
+    f"Instagram, прошлый месяц: 1 и 30 нояб. (раньше «сегодня» бралось за 1 нояб.): {got}")
+ui.dump = lambda *a, **k: ig_oct_nov(heads=False)
+taps.clear()
+say(accstats._ig_pick_range(1, W) is None and not taps, "без заголовков месяцев не угадывает — ничего не нажимает")
+
+END = span(D(2026, 10, 11), D(2026, 11, 30))
+ui.dump = lambda *a, **k: tt_view(END, 903)
+taps.clear()
+say(accstats._tt_pick_range(1, W) and [dict((c.bounds, d) for d, c in accstats._tt_map(W)).get(t.bounds)
+                                        for t in taps[:2]] == [D(2026, 11, 30)] * 2 and taps[2] == (540, 2313),
+    "TikTok, вчера: кольца «сегодня» нет — 30 нояб. по дате, потом «Обновить»")
+taps.clear()
+swipes.clear()
+say(accstats._tt_pick_dates(D(2026, 11, 2), D(2026, 11, 30), W) and not swipes,
+    "TikTok, прошлый месяц: 2–30 нояб. на экране — без листания")
+
+# Открылся на декабре 2025-го и свёрнутым: список 107 px, рамки клеток перевёрнуты.
+folded = [N(b=(0, 1300, 1080, 1407))] + [N(b=(x, 1429, x + 154, 1407)) for x in XS]
+folded[0].cls = "androidx.recyclerview.widget.RecyclerView"
+opened = [N(b=(0, 903, 1080, 2103))] + tt_view(END, 903)
+opened[0].cls = "androidx.recyclerview.widget.RecyclerView"
+cal = {"now": folded, "pos": 0}
+ui.dump = lambda *a, **k: cal["now"]
+
+
+def swipe_cal(cmd, check=True):
+    swipes.append(cmd)
+    cal["pos"] += 1
+    cal["now"] = opened if cal["pos"] >= 2 else folded[:1] + tt_view(span(D(2025, 12, 1), D(2026, 1, 31)), 903)
+    return ""
+
+
+adb.shell = swipe_cal
+swipes.clear()
+say(accstats._tt_to_end(W) and cal["now"] is opened and swipes[0].split()[3] == "1353",
+    f"свёрнутый календарь: первый свайп изнутри полосы 107 px, дальше до конца ({len(swipes)} свайпа)")
+adb.shell = shell
+NOW[0] = dt.datetime(2026, 10, 29, 12, 0)
+
 # --------------------------------------------------------- YouTube
 print("\n--- YouTube: график, «28 ДН», чип месяца ---")
 CHIPS = [N(desc=d, b=(x, 269, x + 150, 357), clickable=True)
