@@ -2424,9 +2424,32 @@ def _tt_blind_describe(cells):
             f"выбранных {kinds['r']}), даты по дням недели не сошлись")
 
 
+def _tt_blind_to_end(w, h):
+    """Календарь без подписей — к последнему месяцу, как `_tt_to_end`: 1-го
+    числа TikTok открывает его на декабре прошлого года (живьём 01.12.2026 —
+    «чисел 31, чёрных 31», даты не сошлись). Листаем, пока числа на снимке
+    не перестанут меняться. Палец — у самого верха списка: свёрнутый
+    календарь листается только там. True — дошли до конца."""
+    last = None
+    for _ in range(18):
+        cells, frame = _tt_blind_cells(w, h)
+        if frame is None:
+            return False
+        sig = [(c["x"], c["y"], c["kind"]) for c in cells]
+        if sig == last:
+            return True
+        last = sig
+        a, b = frame
+        y1 = a + int(0.02 * h)
+        adb.shell(f"input swipe {w // 2} {y1} {w // 2} {max(60, y1 - (b - a))} 250", check=False)
+        human.pause(0.8, 1.0)
+    return False
+
+
 def _tt_blind_pick(first, last, w, h):
     """В календаре без подписей выбрать first..last, листая к нужному месяцу,
     и нажать «Update». True — нажато."""
+    _tt_blind_to_end(w, h)
     known = None
     for target in (first, last):
         for _ in range(6):
@@ -2465,9 +2488,13 @@ def _tt_blind_pick(first, last, w, h):
 def _tt_blind_range(days, w, h):
     """Последние `days` дней в календаре без подписей: конец — вчерашний для
     TikTok день, не выбирается — позавчерашний. True — выбрано и обновлено."""
+    _tt_blind_to_end(w, h)
     cells, _ = _tt_blind_cells(w, h)
     dated = _tt_blind_dates(cells)
     today = _tt_blind_today(dated)
+    if today is None and dated and dated[-1][0] >= dt.date.today() - dt.timedelta(days=2):
+        # Серой клетки нет — 1-е число, календарь кончается вчерашним днём.
+        today = dated[-1][0] + dt.timedelta(days=1)
     if today is None:
         TT_CAL["why"] = _tt_blind_describe(cells)
         return False

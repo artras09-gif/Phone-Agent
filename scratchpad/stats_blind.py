@@ -244,6 +244,69 @@ say(len(taps) == 3 and taps[0] == taps[1] and taps[0][0] == int(4.5 * COL)
     and abs(taps[0][1] - (1249 + 4 * 162 + 19)) <= 4 and taps[-1] == (W // 2, 2668),
     f"29-е — дважды по месту клетки, потом «Update»: {taps}")
 
+print("\n--- 1-е число: календарь открылся на декабре прошлого года (живьём 01.12.2026) ---")
+
+
+def month_view(first_col, ndays):
+    """Один месяц, все числа чёрные (как на снимке 01.12: «чисел 31, чёрных 31»)."""
+    s = Screen()
+    s.box(0, 0, W, 748, DIM)
+    s.box(0, 748, W, H, WHITE)
+    s.box(540, 813, 740, 855, (0, 0, 0))
+    s.box(1160, 815, 1215, 852, (0, 0, 0))
+    for c in range(7):
+        s.box(int((c + 0.5) * COL) - 30, 968, int((c + 0.5) * COL) + 30, 998, (150, 150, 150))
+    s.box(0, 1048, W, 1050, (225, 225, 225))
+    s.box(470, 1099, 810, 1137, (0, 0, 0))               # заголовок месяца
+    col, y = first_col, 1249
+    for d in range(1, ndays + 1):
+        cx = int((col + 0.5) * COL)
+        s.box(cx - 20, y, cx + 20, y + 38, (0, 0, 0))
+        col += 1
+        if col == 7:
+            col, y = 0, y + 162
+    s.box(52, 2590, 1228, 2746, (254, 44, 85))
+    return s
+
+
+real_today = Today.__dict__["today"]
+Today.today = classmethod(lambda cls: cls(2026, 12, 1))
+far, end = month_view(1, 31), month_view(0, 30)          # дек. 2025 — с понедельника, нояб. 2026 — с вс
+SCREEN["s"] = far
+cells, _ = accstats._tt_blind_cells(W, H)
+say(len(cells) == 31 and accstats._tt_blind_dates(cells) == [],
+    "декабрь 2025-го: 31 чёрное число, даты не сходятся (как на живом телефоне)")
+
+
+def swipe_to_end(cmd, *a, **k):
+    swipes.append(cmd)
+    SCREEN["s"] = end
+    return ""
+
+
+adb.shell = swipe_to_end
+swipes.clear()
+say(accstats._tt_blind_to_end(W, H) and SCREEN["s"] is end and len(swipes) == 2
+    and int(swipes[0].split()[3]) < 1249 and int(swipes[0].split()[5]) < int(swipes[0].split()[3]),
+    f"долистал до конца: палец у верха списка и вверх, {len(swipes)} свайпа — дальше не меняется")
+SCREEN["s"] = far
+picked = []
+accstats._tt_blind_pick = lambda a, b, w, h: picked.append((a, b)) or True
+accstats._tt_blind_seen = lambda waits=2: {"период": "Nov 30 - Nov 30", "просмотры": "2,5K"}
+say(accstats._tt_blind_range(1, W, H) and picked == [(dt.date(2026, 11, 30),) * 2],
+    f"серой «сегодня» нет — вчера = последний день календаря, 30 нояб.: {picked}")
+accstats._tt_blind_pick, accstats._tt_blind_seen = real_pick, real_seen
+SCREEN["s"] = far
+taps.clear()
+say(accstats._tt_blind_pick(dt.date(2026, 11, 1), dt.date(2026, 11, 30), W, H) and len(taps) == 3
+    and taps[0][0] == int(0.5 * COL) and abs(taps[0][1] - (1249 + 19)) <= 4
+    and taps[1][0] == int(1.5 * COL) and abs(taps[1][1] - (1249 + 4 * 162 + 19)) <= 4
+    and taps[2] == (W // 2, 2668),
+    f"месяц из декабря 2025-го: долистал, 1 и 30 нояб., «Update»: {taps}")
+Today.today = real_today
+adb.shell = lambda cmd, *a, **k: swipes.append(cmd) or ""
+SCREEN["s"] = calendar()
+
 print("\n--- период и просмотры со снимка — моделью ---")
 import vision  # noqa: E402
 png = os.path.join(tmp, "a.png")
