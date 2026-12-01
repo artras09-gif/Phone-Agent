@@ -201,5 +201,71 @@ cx, cy = taps_xy[0]
 say(abs(cx - W * adv["pause_xy"][0]) < 2 and abs(cy - 2400 * adv["pause_xy"][1]) < 2,
     f"нажатие в центр видео ({cx},{cy}), не по кнопкам")
 
+print("\n--- трек, который YouTube подставил сам (01.12: «объяснялка без звука, только с музыкой») ---")
+say(adv.get("drop_sound") and recipes["shorts"].get("rev", 0) >= 10,
+    "в маршруте: drop_sound у редактора и новая версия маршрута — дойдёт до старых установок")
+
+
+def editor(track):
+    return [node(desc=(f"{track}\n\nНастроить или изменить звуковую дорожку" if track else "Добавить звук"),
+                 rid="com.google.android.youtube:id/shorts_edit_sound_button", bounds=(325, 137, 755, 247)),
+            node(track or "Добавить трек", rid="com.google.android.youtube:id/sound_button_title",
+                 bounds=(446, 166, 711, 219), clickable=False),
+            node("Далее", rid="com.google.android.youtube:id/shorts_post_bottom_button",
+                 bounds=(557, 2086, 1036, 2177))]
+
+
+OVERLAY = [node("Chu♡Chu♡Chu", rid="com.google.android.youtube:id/sound_button_title",
+                bounds=(446, 192, 711, 245), clickable=False),
+           node(desc="Закрыть", rid="com.google.android.youtube:id/overlay_dialog_fragment_close_button",
+                bounds=(0, 154, 176, 314)),
+           node(desc="Удалить трек", rid="com.google.android.youtube:id/overlay_dialog_fragment_delete_button",
+                bounds=(904, 154, 1080, 314)),
+           node("Готово", rid="com.google.android.youtube:id/overlay_dialog_fragment_done",
+                bounds=(845, 2116, 1036, 2177))]
+DETAILS = [node("", desc="Добавьте название", bounds=(302, 284, 1047, 388))]
+st = {"screen": "track", "taps": [], "delete_works": True}
+
+
+def s_dump(retries=1, tolerant=True):
+    return {"track": editor("Chu♡Chu♡Chu"), "clean": editor(""), "overlay": OVERLAY,
+            "details": DETAILS}[st["screen"]]
+
+
+def s_tap(n):
+    st["taps"].append(n.text or n.desc.split("\n")[0])
+    rid = n.rid.split("/")[-1]
+    if rid == "shorts_edit_sound_button":
+        st["screen"] = "overlay"
+    elif rid == "overlay_dialog_fragment_delete_button" and st["delete_works"]:
+        st["screen"] = "clean"
+    elif rid == "overlay_dialog_fragment_done":
+        st["screen"] = "track"
+    elif n.text == "Далее":
+        st["screen"] = "details"
+
+
+ui.dump, ui.tap_node = s_dump, s_tap
+device.back = lambda: st.__setitem__("screen", "track" if st["screen"] == "overlay" else st["screen"])
+res = poster._advance_until(dict(adv, timeout=60), {}, tempfile.mkdtemp(), 8)
+say(st["screen"] == "details" and st["taps"] == ["Chu♡Chu♡Chu", "Удалить трек", "Далее"]
+    and "убрал трек «Chu♡Chu♡Chu»" in res,
+    f"трек убран до «Далее»: {st['taps']} — {res[:120]}")
+st.update(screen="clean", taps=[])
+poster._advance_until(dict(adv, timeout=60), {}, tempfile.mkdtemp(), 8)
+say(st["taps"] == ["Далее"], f"трека нет («Добавить звук») — звук не трогаю: {st['taps']}")
+say(all(not poster._added_track([node(t, rid="x:id/sound_button_title")]) for t in
+        ("Добавить трек", "Добавить звук", "Add sound", "Add track", "Añadir sonido"))
+    and poster._added_track([node("Chu♡Chu♡Chu", rid="x:id/sound_button_title")]) == "Chu♡Chu♡Chu",
+    "«Добавить трек/звук» на любом языке — не трек; название песни — трек")
+st.update(screen="track", taps=[], delete_works=False)
+try:
+    poster._advance_until(dict(adv, timeout=60), {}, tempfile.mkdtemp(), 8)
+    failed = ""
+except poster.StepFailed as e:
+    failed = str(e)
+say("с чужой музыкой не публикую" in failed and "Далее" not in st["taps"],
+    f"убрать не вышло — не публикую, «Далее» не нажато: {st['taps']}")
+
 print("\nИТОГ:", "всё зелёное" if ok else "ЕСТЬ ПАДЕНИЯ")
 sys.exit(0 if ok else 1)

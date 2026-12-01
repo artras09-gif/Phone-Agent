@@ -1512,6 +1512,96 @@ def _set_length(nodes, ctx, notes):
     return nodes
 
 
+# Трек, который YouTube подставляет сам (живьём 2026-12-01, YouTube 21.47 на
+# Redmi): в редакторе Shorts сверху кнопка звука с названием трека
+# («Chu♡Chu♡Chu»), а в «Громкости» — «Your audio 100%» и трек тоже 100%:
+# музыка поверх голоса. Пост 01.12 так и вышел — «объяснялка без звука, только
+# с музыкой». Убираем: кнопка звука → «Удалить трек». Не вышло — не публикуем.
+SOUND_BUTTON = "shorts_edit_sound_button"
+SOUND_TITLE = "sound_button_title"
+SOUND_DELETE = [{"rid": "overlay_dialog_fragment_delete_button"}, {"desc": "Удалить трек"},
+                {"desc": "Remove track"}, {"desc": "Delete track"}, {"desc": "Eliminar pista"},
+                {"desc": "Quitar pista"}]
+SOUND_CONFIRM = [{"text": "Удалить", "clickable": True}, {"text": "Delete", "clickable": True},
+                 {"text": "Remove", "clickable": True}, {"text": "Eliminar", "clickable": True},
+                 {"text": "Quitar", "clickable": True}]
+SOUND_DONE = [{"rid": "overlay_dialog_fragment_done"}]
+# Подпись кнопки звука, когда трека НЕТ, — это не трек (живьём 01.12 подставлял
+# не каждый раз: без трека на кнопке «Добавить трек»).
+NO_TRACK = re.compile(r"^((добавить|выбрать) (звук|трек|музыку)|звук|трек|музыка|"
+                      r"add (a )?(sound|track|music)|sound|track|music|"
+                      r"(añadir|agregar) (un )?(sonido|pista|música)|sonido|pista|música)$", re.I)
+
+
+def _rid_is(node, rid):
+    return (node.rid or "").split("/")[-1] == rid
+
+
+def _added_track(nodes):
+    """Название трека, подставленного в редакторе Shorts, или "" — трека нет."""
+    for n in nodes or []:
+        if _rid_is(n, SOUND_TITLE) and (n.text or "").strip() and not NO_TRACK.match(n.text.strip()):
+            return n.text.strip()
+    return ""
+
+
+def _clean_editor(nodes):
+    """Редактор Shorts на месте, и трека в нём нет."""
+    return any(_rid_is(n, SOUND_BUTTON) for n in nodes or []) and not _added_track(nodes)
+
+
+def _drop_sound(nodes, ctx, notes, log_path=None, index=0):
+    """Редактор Shorts: подставленный YouTube трек — убрать. Возвращает
+    свежее дерево экрана; убрать не вышло — StepFailed (с чужой музыкой не
+    публикуем). Окно звука у длинного ролика открывается не сразу (живьём
+    01.12 на 58-секундном не вышло с паузой в 2 с) — каждый шаг ждём до 8 с."""
+    track = _added_track(nodes)
+    if not track:
+        return nodes
+
+    def wait(test, seconds=8.0):
+        end, tree = time.time() + seconds, nodes
+        while True:
+            tree = ui.dump(retries=1, tolerant=True)
+            hit = test(tree)
+            if hit or time.time() > end:
+                return hit, tree
+            time.sleep(0.7)
+
+    for _ in range(2):
+        button = next((n for n in nodes if _rid_is(n, SOUND_BUTTON) and n.clickable), None)
+        if button is None:
+            break
+        ui.tap_node(button)
+        delete, nodes = wait(lambda t: ui.find_any(t, SOUND_DELETE))
+        if delete is None:
+            device.back()                                 # открылось не то — закрыть
+            _, nodes = wait(lambda t: any(_rid_is(n, SOUND_BUTTON) for n in t), 4)
+            continue
+        ui.tap_node(delete)
+        # Дальше бывает «Удалить трек?» — подтвердить; окно звука может
+        # остаться открытым — «Готово»; ждём редактор без трека.
+        end = time.time() + 8
+        while time.time() < end:
+            human.pause(0.8, 1.2)
+            nodes = ui.dump(retries=1, tolerant=True)
+            if _clean_editor(nodes):
+                break
+            confirm = ui.find_any(nodes, SOUND_CONFIRM)
+            done = ui.find_any(nodes, SOUND_DONE) if confirm is None else None
+            if confirm is not None or (done is not None and ui.find_any(nodes, SOUND_DELETE) is None):
+                ui.tap_node(confirm or done)
+        if _clean_editor(nodes):
+            notes.append(f"убрал трек «{track}», который YouTube подставил сам")
+            return nodes
+    if log_path:
+        _snap(log_path, index, "SOUND")
+        with open(os.path.join(log_path, f"{index:02d}_sound.txt"), "w", encoding="utf-8") as f:
+            f.write(ui.describe(nodes, limit=80))
+    raise StepFailed(f"YouTube сам подставил к видео трек «{track}» (музыка поверх звука), а убрать "
+                     "его не вышло — с чужой музыкой не публикую")
+
+
 # Где кнопка «вперёд», если дерево экрана не снимается (под играющим видео
 # uiautomator молчит). Только для кнопок перехода — «Готово»/«Далее»; что
 # модель назвала, сверяется со списком, публикующие отбрасываются.
@@ -1669,6 +1759,10 @@ def _advance_until(step, ctx, log_path, index):
             continue
         if step.get("length_chip"):
             nodes = _set_length(nodes, ctx, notes)
+            again = [n for sel in advance for n in ui.find(nodes, **sel) if n.area > 0]
+            node = again[-1] if again else node
+        if step.get("drop_sound") and _added_track(nodes):
+            nodes = _drop_sound(nodes, ctx, notes, log_path, index)
             again = [n for sel in advance for n in ui.find(nodes, **sel) if n.area > 0]
             node = again[-1] if again else node
         name = (node.text or node.desc or "?")[:30]
