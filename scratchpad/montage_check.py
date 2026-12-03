@@ -238,19 +238,79 @@ box = montage.model_box(soft, SW, SH, (0, 0.26, 1, 0.9))
 say(box == (0, 60, SW - 1, SH - 1), f"не по центру — слабый край не режем, только найденный: {box}")
 say(montage.look_box([0, 24, 100, 77]) == (0.0, 0.24, 1.0, 0.77) and montage.look_box("мимо") is None
     and montage.look_box([50, 50, 52, 52]) is None, "ответ модели в процентах → доли, мусор отброшен")
-_saved_af = montage._ask_frame
-montage._ask_frame = lambda *a: {"faces": [[17, 13, 47, 34], [0, 19, 8, 41], "мусор", [5, 5, 5.5, 5.5]]}
-say(montage.face_hint("в", "ff", {}) == (0.17, 0.13, 0.47, 0.34), "из лиц модели — самое крупное, мусор отброшен")
-montage._ask_frame = lambda *a: {"faces": []}
-say(montage.face_hint("в", "ff", {}) is None, "лиц нет — не двигаем")
-montage._ask_frame = _saved_af
-for args, want, why in [
-        ((-136, 2190, (0.05, 0.15), 300, 1450), 258, "лицо наверху под заголовком — ролик опущен, лицо в окне с запасом"),
-        ((-136, 2190, (0.4, 0.5), 300, 1450), -136, "лицо и так в окне — не двигаем"),
-        ((-136, 2190, (0.85, 0.95), 300, 1450), -700, "лицо внизу под подписью канала — ролик поднят"),
-        ((-136, 2190, (0.0, 0.05), 300, 1450), 300, "лицо у самого верха — опускаем, но щелей между плашками нет")]:
-    got = montage.place_focus(*args)
-    say(got == want, f"{why}: y {got}")
+print("2в. Чужой текст и лица (03.12)")
+_saved_ap = montage._ask_png
+per_frame = {b"F0": {"text": [[5, 4, 95, 12], "мусор"], "faces": [[30, 40, 50, 55]]},
+             b"F1": {"text": [[12, 84, 88, 91]], "faces": []},
+             b"F3": {"text": [[10, 85, 90, 92]], "faces": [[20, 30, 60, 60], [5, 5, 5.5, 5.5]]},
+             b"F5": None}
+shots_asked = []
+montage._ask_png = lambda png, prompt, tokens=300: (shots_asked.append((png, prompt)), per_frame.get(png))[1]
+got = montage.marks_hint([b"F0", b"F1", b"F2", b"F3", b"F4", b"F5"])
+say([p for p, _ in shots_asked] == [b"F0", b"F1", b"F2", b"F3", b"F4", b"F5"] and "НАЛОЖЕННЫЙ" in shots_asked[0][1],
+    f"текст и лица спрашиваются по каждому кадру отдельно: {[p for p, _ in shots_asked]}")
+say(got == {"text": [[0.05, 0.04, 0.95, 0.12, 0.333], [0.12, 0.84, 0.88, 0.91, 0.667],
+                     [0.1, 0.85, 0.9, 0.92, 0.667]],
+            "faces": [[0.3, 0.4, 0.5, 0.55], [0.2, 0.3, 0.6, 0.6]], "frames": 3},
+    f"рамки со всех кадров, мусор отброшен; у текста — доля кадров, где на том же месте есть текст: {got}")
+say(montage._covers((0.7, 0.2, 0.93, 0.26), (0.0, 0.14, 1.0, 0.28)) is False
+    and montage._covers((0.0, 0.14, 1.0, 0.28), (0.7, 0.2, 0.93, 0.26)) is True,
+    "ник под строкой титра титр постоянным не делает, а титр поверх ника — ник «есть»")
+montage._ask_png = lambda png, prompt, tokens=300: None
+say(montage.marks_hint([b"F0", b"F1"]) is None, "модель не ответила ни по одному кадру — None, монтаж как раньше")
+who_asked = []
+montage._ask_png = lambda png, prompt, tokens=300: (who_asked.append((png, prompt)), {"people": [
+    {"who": "Владимир Путин", "sure": "high", "by": "лицо"}, {"who": "охранник", "sure": "low"},
+    "мусор", {"who": ""}]})[1]
+frames6 = [b"F0", b"F1", b"F2", b"F3", b"F4", b"F5"]
+people = montage.who_hint(frames6)
+say(who_asked[-1][0] == frames6 and "Кто на них" in who_asked[-1][1]
+    and people == "Владимир Путин (лицо); охранник — не уверен",
+    f"«кто в кадре» — отдельным вопросом по всем кадрам: {people!r}")
+n = len(who_asked)
+say(montage.who_hint([]) == "" and len(who_asked) == n, "кадров нет — про людей не спрашиваем")
+montage._ask_png = _saved_ap
+
+say(montage.text_trim([(0.05, 0.03, 0.95, 0.12)], [(0.3, 0.3, 0.6, 0.6)]) == (0.14, 0.0, False),
+    "заголовок автора сверху, лицо ниже — верхняя полоса с ним срезается")
+say(montage.text_trim([(0.1, 0.86, 0.9, 0.93)], []) == (0.0, 0.16, False),
+    "субтитры снизу — нижняя полоса срезается")
+say(montage.text_trim([(0.05, 0.03, 0.95, 0.12)], [(0.3, 0.05, 0.6, 0.3)]) == (0.0, 0.0, True),
+    "текст сверху рядом с лицом — не режем, лицо важнее")
+say(montage.text_trim([(0.1, 0.45, 0.9, 0.52)], []) == (0.0, 0.0, False),
+    "текст посреди кадра полосой не срезать")
+say(montage.text_trim([(0.72, 0.2, 0.93, 0.27)], []) == (0.0, 0.0, False),
+    "ник автора на 20–27 % высоты — ради него треть картинки не режем (проба 03.12)")
+say(montage.text_trim([(0.7, 0.02, 0.95, 0.06)], []) == (0.08, 0.0, False),
+    "ник у самого края — узкая полоса с ним срезается")
+say(montage.text_trim([(0.05, 0.03, 0.95, 0.12, 0.125)], []) == (0.0, 0.0, False),
+    "титр вступления (на одном кадре из восьми) — полосу на весь ролик ради него не режем")
+got = montage.place_marks(0, 1920, [(0.1, 0.40, 0.9, 0.46, 0.125)], [], 531, 1447)
+say(got["grow"] == (0, 0), f"ради разового текста плашки не растут: {got}")
+say(montage.text_trim([(0, 0.2, 1, 0.28), (0, 0.68, 1, 0.8)], []) == (0.3, 0.0, False),
+    "срезать обе полосы — останется меньше половины ролика: режем одну, меньшую")
+# Окно между плашками 531..1447 (rusorama), ролик 1080x1920, по центру y=0.
+W1, W2 = 531, 1447
+got = montage.place_marks(0, 1920, [], [(0.3, 0.1, 0.6, 0.2)], W1, W2)
+say(got["y"] >= W1 - int(0.1 * 1920) + 16 and not got["hit"] and got["grow"] == (0, 0),
+    f"лицо наверху под заголовком — ролик опущен, лицо в окне: y {got['y']}")
+got = montage.place_marks(0, 1920, [], [(0.3, 0.4, 0.6, 0.5)], W1, W2)
+say(got["y"] == 0 and got["grow"] == (0, 0), f"лицо и так в окне, текста нет — не двигаем: {got}")
+got = montage.place_marks(0, 1920, [(0.1, 0.62, 0.9, 0.68)], [(0.3, 0.3, 0.6, 0.45)], W1, W2)
+t1 = got["y"] + 0.62 * 1920
+f1, f2 = got["y"] + 0.3 * 1920, got["y"] + 0.45 * 1920
+say(got["left"] == 0 and t1 >= W2 - got["grow"][1] and f1 >= W1 + got["grow"][0] and f2 <= W2 - got["grow"][1],
+    f"субтитры посреди ролика — под нижней плашкой, лицо в окне: {got}")
+got = montage.place_marks(0, 1920, [(0.1, 0.40, 0.9, 0.46)], [(0.3, 0.25, 0.6, 0.38), (0.3, 0.48, 0.6, 0.66)], W1, W2)
+say(not got["hit"] and got["left"] > 0 and got["blocked"],
+    f"текст между двумя лицами — лица важнее, текст остался, сказано почему: {got}")
+got = montage.place_marks(0, 1920, [(0.1, 0.40, 0.9, 0.46)], [], W1, W2)
+say(got["left"] == 0 and max(got["grow"]) <= int((W2 - W1) * montage.PLATE_GROW),
+    f"лиц нет — текст закрыт сдвигом и плашкой не больше {montage.PLATE_GROW:.0%} окна: {got}")
+say(montage.layout_note({"text_left": 30, "blocked": True}).endswith("мешало лицо, его не закрываю.")
+    and montage.layout_note({"text_left": 30}).endswith("он поверх самой съёмки.")
+    and montage.layout_note({"text_left": 12}) == "",
+    "в «готово» — пометка, если чужой текст закрыть не вышло (мелочь не в счёт)")
 asked_frames = []
 import vision as _v  # noqa: E402
 _saved_ask = _v.ask
@@ -711,16 +771,16 @@ linkfetch.fetch = lambda url, outdir, say=None, probe=False: (
     os.path.join(outdir, "source.mp4"), {"description": "Kim Jong-un recibe a Putin", "uploader": "a"},
     ["обновил скачивалку (stable-py, 2026.11.23)"])
 montage.probe = lambda path, ffprobe, ffmpeg=None: {"w": 1280, "h": 720, "duration": 12.0, "audio": True}
-montage.storyboard = lambda *a: b"PNG"
+montage.shots = lambda *a: [b"PNG1", b"PNG2"]
 import scheduler  # noqa: E402
 scheduler.looks_like_video = lambda path: None
 texts = {}
 
 
-def fake_texts(tpl_, source, author="", board=b"", user_title="", rejected=None, redo="all",
-               facts=None, keep=""):
+def fake_texts(tpl_, source, author="", board=(), user_title="", rejected=None, redo="all",
+               facts=None, keep="", people=""):
     texts.update(source=source, user_title=user_title, rejected=rejected, board=board, redo=redo,
-                 facts=facts, keep=keep)
+                 facts=facts, keep=keep, people=people)
     if texts.pop("fail", None):
         raise montage.MontageError("модель не написала заголовок и описание (тест)")
     return {"title": user_title or texts.get("next_title") or "KIM JONG-UN RECIBE | A PUTIN",
@@ -735,13 +795,15 @@ montage.write_texts = fake_texts
 
 looks, hints = [], []
 montage.frame_hint = lambda path, ff, meta: (hints.append(path), (0.0, 0.1, 1.0, 0.9))[1]
-montage.face_hint = lambda path, ff, meta: (hints.append(path), (0.3, 0.1, 0.5, 0.2))[1]
+MARKS = {"text": [[0.0, 0.0, 1.0, 0.1]], "faces": [[0.3, 0.1, 0.5, 0.2]]}
+montage.marks_hint = lambda frames: (hints.append(("marks", frames)), json.loads(json.dumps(MARKS)))[1]
+montage.who_hint = lambda frames: (hints.append(("who", frames)), "Путин (по лицу)")[1]
 
 
-def fake_render(src, title, tpl_, out, tools, meta=None, cap_mb=None, hint=None, face=None):
+def fake_render(src, title, tpl_, out, tools, meta=None, cap_mb=None, hint=None, marks=None):
     renders.append((title, cap_mb))
     looks.append(hint() if hint else None)    # ровных полей «нет» — спросили модель
-    looks.append(face() if face else None)    # ролик «высокий» — спросили про лицо
+    looks.append(marks() if marks else None)  # где чужой текст и лица — спросили модель
     with open(out, "wb") as f:
         f.write(b"v" * 2048)
 
@@ -770,7 +832,9 @@ say(found and found[0]["msg"] == 555 and found[0]["thread"] == str(STOCK),
 say(any("обновил скачивалку" in s for s in sent) and any(s.startswith("✅ #1") for s in sent),
     "в теме монтажа — заметка о починке и «✅ #1»")
 say(renders[-1][1] is None, "свой сервер Bot API — без потолка размера")
-say(texts["board"] == b"PNG", "модели дана раскадровка ролика")
+say(texts["board"] == [b"PNG1", b"PNG2"] and texts["people"] == "Путин (по лицу)"
+    and ("marks", [b"PNG1", b"PNG2"]) in hints and ("who", [b"PNG1", b"PNG2"]) in hints,
+    "модели даны кадры ролика и отдельно — кто в кадре")
 done = next(s for s in sent if s.startswith("✅ #1"))
 say("Otra idea" not in done and "По-русски:" in done and "Ким встречает Путина." in done,
     f"в «готово» — заголовок и перевод, без списка других заголовков:\n{done}")
@@ -781,9 +845,9 @@ say([[(b["text"], b["callback_data"]) for b in row_] for row_ in keys]
     f"под «готово» — «Одобрить», «Заголовок», «Описание», «Свой…», «Всё заново»: {keys}")
 say(jobs.montage_get(1)["facts"] == "РАЗБОР-1" and jobs.montage_get(1)["theme"] == "встреча Кима и Путина",
     "разбор ролика сохранён в заказе — для нового описания без скачивания")
-say(looks[-2:] == [(0.0, 0.1, 1.0, 0.9), (0.3, 0.1, 0.5, 0.2)]
-    and json.loads(jobs.montage_get(1)["frame"]) == {"frame": [0.0, 0.1, 1.0, 0.9], "face": [0.3, 0.1, 0.5, 0.2]},
-    f"где съёмка и где лицо по мнению модели — в рендер и в заказ (для переделки): {looks[-2:]}")
+say(looks[-2:] == [(0.0, 0.1, 1.0, 0.9), MARKS]
+    and json.loads(jobs.montage_get(1)["frame"]) == {"marks": MARKS, "frame": [0.0, 0.1, 1.0, 0.9]},
+    f"где съёмка, чужой текст и лица — в рендер и в заказ (для переделки): {looks[-2:]}")
 
 print("7б. Видео файлом из Telegram — главный путь, пока ссылки не готовы")
 uploads.clear()
@@ -951,14 +1015,14 @@ api.clear()
 hints_before = len(hints)
 montage.process(tid)
 row = jobs.montage_get(tid)
-say(texts["redo"] == "title" and texts["user_title"] == "" and texts["board"] == b""
+say(texts["redo"] == "title" and texts["user_title"] == "" and texts["board"] == []
     and texts["facts"] == "РАЗБОР-1" and texts["keep"] == "Descripción segunda.\n🙃 ¿Y si fuera al revés?",
     f"новый заголовок пишется по прошлому разбору, к прежнему описанию: {texts['keep']!r}")
 say(renders and renders[-1][0] == "NUEVO | TÍTULO" and row["title"] == "NUEVO | TÍTULO"
     and row["stock_msg"] not in (0, before["stock_msg"])
     and ("deleteMessage", before["stock_msg"]) in [(m, p.get("message_id")) for m, p in api],
     "перемонтировано с новым заголовком, прежнее видео в запасах заменено")
-say(looks[-2:] == [(0.0, 0.1, 1.0, 0.9), (0.3, 0.1, 0.5, 0.2)] and len(hints) == hints_before,
+say(looks[-2:] == [(0.0, 0.1, 1.0, 0.9), MARKS] and len(hints) == hints_before,
     f"новый заголовок — та же обрезка и место, модель второй раз не спрашиваем: {looks[-2:]}")
 
 approved = jobs.montage_get(tid)
@@ -982,7 +1046,7 @@ say(any("пишу новое описание и перемонтирую с т�
 uploads.clear()
 montage.process(tid)
 row = jobs.montage_get(tid)
-say(texts["redo"] == "caption" and texts["user_title"] == approved["title"] and texts["board"] == b"PNG"
+say(texts["redo"] == "caption" and texts["user_title"] == approved["title"] and texts["board"] == [b"PNG1", b"PNG2"]
     and texts["keep"] == "🆕 NUEVO TÍTULO" and uploads and row["facts"] == "РАЗБОР-1",
     "…ролик смотрится заново, заголовок прежний, разбор теперь сохранён")
 with open(montage._memory_path("rusorama"), "w", encoding="utf-8") as f:
@@ -1246,17 +1310,18 @@ if ff:
                     "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-shortest", src], check=True)
     import struct  # noqa: E402
-    board = montage.storyboard(src, ff, montage.probe(src, None, ff))
-    bw, bh = struct.unpack(">II", board[16:24]) if board[:4] == b"\x89PNG" else (0, 0)
-    say((bw, bh) == (1440, 808), f"раскадровка 4x4 по 360 px — одной картинкой: {bw}x{bh}")
-    one = montage.storyboard(src, ff, {"w": 640, "h": 360, "duration": 0})
-    say(one[:4] == b"\x89PNG", "длина неизвестна — всё равно картинка, а не пустота")
+    board = montage.shots(src, ff, montage.probe(src, None, ff))
+    sizes = [struct.unpack(">II", b[16:24]) for b in board if b[:4] == b"\x89PNG"]
+    say(len(board) == montage.SHOTS and set(sizes) == {(640, 360)},
+        f"кадры для модели — {montage.SHOTS} отдельных картинок в полный размер: {sizes}")
+    one = montage.shots(src, ff, {"w": 640, "h": 360, "duration": 0})
+    say(len(one) == 1 and one[0][:4] == b"\x89PNG", "длина неизвестна — всё равно кадр, а не пустота")
     # 27.11: «ffmpeg не уложился в 5 мин» на раскадровке ронял весь монтаж.
     keep = montage.BOARD_FRAME_SEC
     montage.BOARD_FRAME_SEC = 0.001
     try:
-        stuck = montage.storyboard(src, ff, montage.probe(src, None, ff))
-        say(stuck == b"", "каждый кадр раскадровки завис — пусто, но без исключения: монтаж идёт дальше")
+        stuck = montage.shots(src, ff, montage.probe(src, None, ff))
+        say(stuck == [], "каждый кадр завис — пусто, но без исключения: монтаж идёт дальше")
     except Exception as e:
         say(False, f"зависшая раскадровка уронила монтаж: {e}")
     montage.BOARD_FRAME_SEC = keep
@@ -1307,14 +1372,22 @@ if ff:
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", tall], check=True)
     plain = montage.render(tall, "EL GESTO | QUE MANDA", tpl, out, (ff, fp))
     info = montage.render(tall, "EL GESTO | QUE MANDA", tpl, out, (ff, fp),
-                          face=lambda: (0.3, 0.02, 0.6, 0.15))
-    asked_face = []
-    short = montage.render(src, "EL GESTO | QUE MANDA", tpl, out, (ff, fp),
-                           face=lambda: asked_face.append(1))
+                          marks=lambda: {"text": [], "faces": [[0.3, 0.02, 0.6, 0.15]]})
     say(not plain["shifted"] and info["shifted"] and info["video"][3] > plain["video"][3]
-        and not asked_face,
-        f"высокий ролик, лицо наверху — опущен из-под заголовка: y {plain['video'][3]} → "
-        f"{info['video'][3]}; про невысокий модель не спрашиваем")
+        and not info["face_hit"],
+        f"высокий ролик, лицо наверху — опущен из-под заголовка: y {plain['video'][3]} → {info['video'][3]}")
+    info = montage.render(tall, "EL GESTO | QUE MANDA", tpl, out, (ff, fp),
+                          marks=lambda: {"text": [[0.1, 0.6, 0.9, 0.66]], "faces": [[0.3, 0.3, 0.6, 0.42]]})
+    say(info["text_left"] == 0 and not info["face_hit"] and info["trim"] == (0.0, 0.0),
+        f"высокий ролик, субтитры под лицом — текст под плашкой, лицо в окне: y {info['video'][3]}")
+    short = montage.render(src, "EL GESTO | QUE MANDA", tpl, out, (ff, fp),
+                           marks=lambda: {"text": [[0.1, 0.86, 0.9, 0.93]], "faces": []})
+    say(short["trim"] == (0.0, 0.16) and short["crop"] == (640, 304, 0, 0) and short["text_left"] == 0,
+        f"горизонтальный ролик, субтитры снизу — нижняя полоса срезана: crop {short['crop']}")
+    middle = montage.render(src, "EL GESTO | QUE MANDA", tpl, out, (ff, fp),
+                            marks=lambda: {"text": [[0.1, 0.45, 0.9, 0.55]], "faces": []})
+    say(middle["crop"] is None and montage.layout_note(middle).endswith("он поверх самой съёмки."),
+        f"текст посреди невысокого ролика — не режем, в «готово» сказано: {middle['text_left']}")
     # Размытая копия ролика вместо полей: по точкам не видно, режем по подсказке модели.
     blurry = os.path.join(tmp, "blurry.mp4")
     subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2",

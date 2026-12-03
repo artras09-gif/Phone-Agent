@@ -1476,22 +1476,23 @@ def ask(png_bytes, prompt, system=None, max_tokens=400, temperature=0.2,
         timeout=None, shrink=None, think=None):
     """Задать модели вопрос по картинке. Возвращает текст ответа.
 
+    `png_bytes` — одна картинка или список: несколько картинок уходят одним
+    сообщением по порядку (кадры ролика для монтажа, 03.12).
     `think` — оставить облачной модели размышление (см. `_completion`).
     """
     kind = provider()
     ok, model = available()
     if not ok:
         raise VisionError(model)
+    pictures = png_bytes if isinstance(png_bytes, (list, tuple)) else [png_bytes]
 
     def build(for_kind):
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": [
-            {"type": "text", "text": prompt},
-            {"type": "image_url",
-             "image_url": {"url": _image_url(png_bytes, shrink, for_kind)}},
-        ]})
+        messages.append({"role": "user", "content": [{"type": "text", "text": prompt}] + [
+            {"type": "image_url", "image_url": {"url": _image_url(p, shrink, for_kind)}}
+            for p in pictures]})
         return messages
 
     if model in _NEEDS_ROOM:

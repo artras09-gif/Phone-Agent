@@ -433,8 +433,8 @@ def content_box(frames, sw, sh):
 #
 # Высокий вертикальный ролик заходит под плашки заголовка и подписи канала,
 # и под заголовком оставалась голова человека. «Где главное» модель называла
-# общими словами («почти весь кадр»), а лица — точно: по самому крупному лицу
-# ролик и сдвигается, чтобы оно было между плашками (`place_focus`).
+# общими словами («почти весь кадр»), а лица — точно: по лицам ролик и
+# сдвигается, чтобы они были между плашками (`place_marks`, ниже).
 
 EDGE_MIN = 14        # перепад яркости на границе съёмки — в КАЖДОМ кадре не меньше
 SNAP = 0.04          # граница ищется не дальше 4 % от места, названного моделью
@@ -446,9 +446,23 @@ FRAME_ASK = ("Это один кадр видео. Где на нём сама �
              "{\"frame\": [лево, верх, право, низ]} — проценты ширины и высоты кадра.")
 # Лица модель находит точно (проба 29.11: голова охранника — [17, 13, 47, 34] при
 # настоящих ~[15, 12, 47, 33], одинаково с двух попыток), в отличие от «главного».
-FACE_ASK = ("Это один кадр видео. Найди лица людей. Ответ только JSON: "
-            "{\"faces\": [[лево, верх, право, низ], ...]} — рамка каждого лица (только лицо и "
-            "волосы, без тела) в процентах ширины и высоты кадра. Лиц нет — пустой список.")
+# С 03.12 тем же вопросом — и наложенный текст: по одному лицу из середины
+# ролика плашка то оставляла чужой текст на виду, то закрывала лицо.
+MARKS_ASK = ("Это один кадр видео. Ответ только JSON: {\"text\": [[лево, верх, право, низ], ...], "
+             "\"faces\": [[лево, верх, право, низ], ...]} — рамки в процентах ширины и высоты кадра. "
+             "text — текст, НАЛОЖЕННЫЙ на видео при монтаже: заголовки, субтитры, подписи, ники и "
+             "водяные знаки авторов, логотипы каналов; каждый блок текста — своей рамкой, плотно "
+             "по буквам. Надписи, снятые камерой (вывески, одежда, экраны, номера машин), не нужны. "
+             "faces — лица людей и персонажей: рамка каждого лица (только лицо и волосы, без тела). "
+             "Чего нет — пустой список.")
+# «Кто в кадре» — отдельным вопросом по крупным кадрам с лицами, без подписи
+# автора (она бывает о другом и сбивает): веб-чат DeepSeek узнавал людей по
+# одному кадру, а в общем разборе ролика модель их не называла.
+WHO_ASK = ("Это кадры одного видео. Кто на них? Если узнаёшь известных людей — политиков, "
+           "актёров, спортсменов, блогеров — или персонажей (аниме, кино, игр, мемов), назови по "
+           "имени и скажи, по чему узнал. Не узнаёшь — опиши, кто это по виду (охранник, ведущий, "
+           "ребёнок…), а имя не придумывай. Ответ по-русски, только JSON: {\"people\": [{\"who\": "
+           "\"имя или кто по виду\", \"sure\": \"high | low\", \"by\": \"по чему узнал\"}]}")
 
 
 def look_box(value, least=0.1):
@@ -464,23 +478,30 @@ def look_box(value, least=0.1):
     return round(x1, 3), round(y1, 3), round(x2, 3), round(y2, 3)
 
 
-def _ask_frame(path, ffmpeg, meta, prompt):
-    """Вопрос модели по одному кадру из середины ролика: словарь из её JSON
-    или None. Любая неудача — None: без подсказки монтаж идёт как раньше."""
+def _ask_png(png, prompt, tokens=300):
+    """Вопрос модели по картинке (или списку картинок): словарь из её JSON или
+    None. Любая неудача — None: без подсказки монтаж идёт как раньше."""
     import vision
 
+    try:
+        raw = vision.ask(png, prompt, max_tokens=tokens, temperature=0.1, timeout=120, shrink=1)
+        data = vision._json_from(raw or "")
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _ask_frame(path, ffmpeg, meta, prompt):
+    """Вопрос модели по одному кадру из середины ролика: словарь из её JSON
+    или None."""
     at = max(0.0, (meta.get("duration") or 0) * 0.5)
     try:
         res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", path,
                     "-frames:v", "1", "-vf", "scale=720:-2", "-f", "image2pipe", "-c:v", "png", "-"],
                    BOARD_FRAME_SEC, step="кадр для модели")
-        if res.stdout[:4] != b"\x89PNG":
-            return None
-        raw = vision.ask(res.stdout, prompt, max_tokens=300, temperature=0.1, timeout=90, shrink=1)
-        data = vision._json_from(raw or "")
     except Exception:
         return None
-    return data if isinstance(data, dict) else None
+    return _ask_png(res.stdout, prompt) if res.stdout[:4] == b"\x89PNG" else None
 
 
 def frame_hint(path, ffmpeg, meta):
@@ -489,12 +510,72 @@ def frame_hint(path, ffmpeg, meta):
     return look_box(data.get("frame")) if data else None
 
 
-def face_hint(path, ffmpeg, meta):
-    """Самое крупное лицо в кадре по мнению модели: доли кадра или None."""
-    data = _ask_frame(path, ffmpeg, meta, FACE_ASK)
-    faces = [look_box(f, least=0.02) for f in (data or {}).get("faces") or [] if isinstance(f, list)]
-    faces = [f for f in faces if f]
-    return max(faces, key=lambda f: (f[2] - f[0]) * (f[3] - f[1])) if faces else None
+def _boxes(value, least):
+    return [b for b in (look_box(v, least) for v in (value if isinstance(value, list) else [])
+                        if isinstance(v, list)) if b]
+
+
+MARKS_TOTAL_SEC = 150              # на разметку всех кадров
+
+
+def _covers(c, b):
+    """Надпись `c` стоит там же, где `b`: заходят друг на друга по ширине и
+    закрывают больше половины высоты `b` (субтитры разной длины, ник на
+    месте). Склеивать рамки нельзя: ник автора под строкой титра делал
+    «постоянным» и титр (проба 03.12)."""
+    over = min(c[3], b[3]) - max(c[1], b[1])
+    return min(c[2], b[2]) > max(c[0], b[0]) and over >= 0.5 * (b[3] - b[1])
+
+
+def marks_hint(frames):
+    """Где на кадрах ролика наложенный текст и лица: {"text": [[x1, y1, x2,
+    y2, доля], ...], "faces": [[x1, y1, x2, y2], ...], "frames": сколько
+    кадров разобрано} в долях кадра, или None — модель не ответила ни по
+    одному кадру. Текст и лица по ходу ролика двигаются — рамки со всех
+    кадров вместе. «Доля» у рамки текста — на какой доле кадров на этом месте
+    есть текст: постоянный (субтитры, ник, чужой заголовок) прячется в первую
+    очередь, а разовый (титр вступления, инфографика) полосы не стоит.
+    Каждый кадр — отдельным вопросом: все кадры одним сообщением модель
+    размечает грубее (шагом 5 %), а по трём кадрам из восьми (проба 03.12)
+    не видно, где голова в остальное время."""
+    if not frames:
+        return None
+    per, faces = [], []
+    deadline = time.time() + MARKS_TOTAL_SEC     # сервис тормозит — хватит и части кадров
+    for png in frames:
+        if time.time() > deadline:
+            break
+        data = _ask_png(png, MARKS_ASK, tokens=500)
+        if data is None:
+            continue
+        per.append(_boxes(data.get("text"), 0.005))
+        faces += [list(b) for b in _boxes(data.get("faces"), 0.02)]
+    if not per:
+        return None
+    text = [[*b, round(sum(any(_covers(c, b) for c in other) for other in per) / len(per), 3)]
+            for boxes in per for b in boxes]
+    return {"text": text, "faces": faces, "frames": len(per)}
+
+
+def who_hint(frames):
+    """Кто в кадре — отдельным вопросом по всем кадрам ролика (одним
+    сообщением): строка для разбора ролика или "" (людей нет, модель не
+    ответила). По кадрам только с найденными лицами нельзя: на пробе 03.12 Си
+    Цзиньпин был как раз на тех, где рамки не спрашивались."""
+    if not frames:
+        return ""
+    data = _ask_png(frames, WHO_ASK, tokens=600) or {}
+    people = []
+    for p in data.get("people") or []:
+        if not isinstance(p, dict) or not str(p.get("who") or "").strip():
+            continue
+        line = str(p["who"]).strip()
+        if str(p.get("by") or "").strip():
+            line += f" ({str(p['by']).strip()})"
+        if str(p.get("sure") or "").strip().lower() == "low":
+            line += " — не уверен"
+        people.append(line)
+    return "; ".join(people)[:600]
 
 
 def _snap(strength, at, size):
@@ -541,23 +622,116 @@ def model_box(frames, sw, sh, frame):
     return left, top, right, bottom
 
 
-def place_focus(vy, vh, focus, top, bottom):
-    """Высокий ролик видно только между плашками (`top`..`bottom`). Сдвигаем
-    его по высоте так, чтобы `focus` (доли y1, y2 по высоте ролика — лицо)
-    было в этом окне с запасом, а само окно оставалось закрыто роликом без
-    щелей. Возвращает новый y."""
-    margin = max(24, int((bottom - top) * 0.06))
-    f1, f2 = vy + focus[0] * vh, vy + focus[1] * vh
-    if f2 - f1 > bottom - top - 2 * margin:
-        shift = (top + bottom) / 2 - (f1 + f2) / 2        # не влезает — по центру окна
-    elif f1 < top + margin:
-        shift = top + margin - f1
-    elif f2 > bottom - margin:
-        shift = bottom - margin - f2
-    else:
-        return vy
-    y = int(min(top, max(bottom - vh, vy + shift))) // 2 * 2
-    return y + 2 if y + vh < bottom else y
+# ------------------------------------------------ чужой текст и лица (03.12)
+#
+# Чужой текст поверх самой съёмки (субтитры, заголовок, ник) по точкам не
+# найти — только модель (`marks_hint`). Дальше два хода, лицо важнее текста:
+# 1. Текст у верхнего или нижнего края ролика срезается вместе с полосой
+#    (`text_trim`) — если в этой полосе нет лица. Так у горизонтального ролика
+#    уходят субтитры снизу, у вертикального — заголовок автора сверху.
+# 2. Высокий ролик выше окна между плашками: подбирается его место и
+#    насколько нарастить плашки, чтобы лица были в окне, а текст — под
+#    плашками (`place_marks`).
+
+TEXT_EDGE = 0.35     # текст в этой доле высоты от края — полосу с ним можно срезать
+TRIM_PAD = 0.02      # запас под неточную рамку модели
+TRIM_KEEP = 0.5      # от ролика остаётся не меньше половины высоты
+TRIM_WIDE = 0.3      # заголовок или субтитры: текст шире этой доли кадра
+TRIM_CHEAP = 0.15    # узкий текст (ник, значок) — только если полоса не глубже этого
+PLATE_GROW = 0.2     # плашки нарастают не больше чем на эту долю окна между ними
+PERSIST = 0.35       # текст хотя бы на такой доле кадров (3 из 8) — постоянный: ради него режем и растим
+
+
+def in_crop(boxes, meta, crop):
+    """Рамки в долях исходного кадра → в долях обрезанного (`crop` — w, h, x, y
+    в пикселях показа); что целиком за обрезкой — долой. Что в рамке после
+    четырёх чисел (доля кадров у текста), остаётся как было."""
+    cw, ch, cx, cy = crop if crop else (meta["w"], meta["h"], 0, 0)
+    out = []
+    for x1, y1, x2, y2, *rest in boxes:
+        b = (max(0.0, (x1 * meta["w"] - cx) / cw), max(0.0, (y1 * meta["h"] - cy) / ch),
+             min(1.0, (x2 * meta["w"] - cx) / cw), min(1.0, (y2 * meta["h"] - cy) / ch))
+        if b[2] - b[0] > 0.004 and b[3] - b[1] > 0.004:
+            out.append(b + tuple(rest))
+    return out
+
+
+def text_trim(texts, faces):
+    """Сколько срезать сверху и снизу (доли высоты), чтобы постоянный
+    наложенный текст у края (пятое число рамки — доля кадров, где он есть)
+    ушёл вместе с полосой, не задев лиц: (сверху, снизу, мешало_лицо)."""
+    face_top = min((f[1] for f in faces), default=1.0)
+    face_bottom = max((f[3] for f in faces), default=0.0)
+    top = bottom = 0.0
+    blocked = False
+    # Ради ника автора в углу не режем треть картинки (проба 03.12: ник на
+    # 20–27 % высоты): узкий текст — только у самого края.
+    for x1, y1, x2, y2, *share in texts:
+        if share and share[0] < PERSIST:
+            continue                     # титр на пару секунд полосы на весь ролик не стоит
+        wide = x2 - x1 >= TRIM_WIDE
+        if y2 <= TEXT_EDGE and (wide or y2 + TRIM_PAD <= TRIM_CHEAP):
+            if y2 + TRIM_PAD <= face_top:
+                top = max(top, y2 + TRIM_PAD)
+            else:
+                blocked = True
+        elif y1 >= 1 - TEXT_EDGE and (wide or 1 - (y1 - TRIM_PAD) <= TRIM_CHEAP):
+            if y1 - TRIM_PAD >= face_bottom:
+                bottom = max(bottom, 1 - (y1 - TRIM_PAD))
+            else:
+                blocked = True
+    if 1 - top - bottom < TRIM_KEEP:            # обе полосы сразу — слишком мало ролика
+        top, bottom = (top, 0.0) if top <= bottom else (0.0, bottom)
+    return round(top, 4), round(bottom, 4), blocked
+
+
+def place_marks(vy, vh, texts, faces, top, bottom, part=1.0):
+    """Высокий ролик видно только между плашками (`top`..`bottom`). Подбираем
+    его y и насколько нарастить плашки (сверху, снизу — не больше PLATE_GROW
+    окна и никогда на лицо): лица (рамки в долях ролика) — в окне, наложенный
+    текст — под плашками. Что важнее, по порядку: не закрыть лицо, закрыть
+    текст, запас вокруг лица, плашки поменьше, сдвиг поменьше.
+
+    Пятое число рамки текста — доля кадров, где на этом месте есть текст:
+    ради разового текста плашки не растут. `part` — сколько весит одна рамка
+    (рамки — со всех кадров, на виду считаем в среднем на кадр).
+
+    Возвращает {"y", "grow": (сверху, снизу), "left": сколько текста осталось
+    на виду (высота в точках x доля ширины), "blocked": текст можно было
+    закрыть, но мешало лицо, "hit": лицо всё равно под плашкой}."""
+    grow = int((bottom - top) * PLATE_GROW)
+    margin = max(16, int((bottom - top) * 0.04))
+    lo, hi = sorted((top, bottom - vh))
+    best = None
+    for y in sorted(set(range(lo + lo % 2, hi + 1, 2)) | {vy}):
+        fs = [(y + f[1] * vh, y + f[3] * vh) for f in faces]
+        hit = sum(max(0.0, min(f2, top) - f1) + max(0.0, f2 - max(f1, bottom)) for f1, f2 in fs)
+        near = sum(max(0.0, min(f2, top + margin) - f1) + max(0.0, f2 - max(f1, bottom - margin))
+                   for f1, f2 in fs)
+        room_t = max(0, min(grow, int(min((f1 for f1, _ in fs), default=1e9) - margin - top)))
+        room_b = max(0, min(grow, int(bottom - margin - max((f2 for _, f2 in fs), default=-1e9))))
+        g_t = g_b = 0
+        left = 0.0
+        for x1, y1, x2, y2, *share in texts:
+            t1, t2 = y + y1 * vh, y + y2 * vh
+            if t2 <= top + g_t or t1 >= bottom - g_b:
+                continue                               # и так под плашкой или за кадром
+            need_t, need_b = int(t2 - top) + 2, int(bottom - t1) + 2
+            steady = not share or share[0] >= PERSIST
+            if steady and need_t <= room_t and (need_t <= need_b or need_b > room_b):
+                g_t = max(g_t, need_t)
+            elif steady and need_b <= room_b:
+                g_b = max(g_b, need_b)
+            else:
+                left += (min(t2, bottom) - max(t1, top)) * (x2 - x1) * part
+        score = (round(hit), round(left), round(near), g_t + g_b, abs(y - vy))
+        if best is None or score < best[0]:
+            best = (score, {"y": y, "grow": (g_t, g_b), "left": round(left, 1), "hit": hit > 0})
+    res = best[1]
+    # Без лиц текста на виду осталось бы меньше — значит, мешали они.
+    res["blocked"] = bool(res["left"] and faces
+                          and place_marks(vy, vh, texts, [], top, bottom, part)["left"] < res["left"])
+    return res
 
 
 def detect_content(path, ffmpeg, meta, hint=None):
@@ -680,83 +854,52 @@ def probe(path, ffprobe, ffmpeg=None):
             "audio": any(s.get("codec_type") == "audio" for s in streams)}
 
 
-BOARD_FRAMES = 16                 # кадров в раскадровке, сеткой 4x4
+SHOTS = 8                         # кадров ролика для модели — каждый отдельной картинкой (6 на пробе 03.12 пропустили Путина)
+SHOT_SIDE = 1920                  # длинная сторона кадра не больше: это и есть полный размер
+BOARD_FRAME_SEC = 40              # на один кадр
+BOARD_TOTAL_SEC = 180             # на все кадры
 
 
-def storyboard(path, ffmpeg, meta):
-    """Раскадровка всего ролика одной картинкой: 16 кадров по порядку, 4x4.
+def shots(path, ffmpeg, meta):
+    """Кадры всего ролика для модели: до SHOTS картинок PNG по порядку,
+    равномерно по длине, каждая в полном размере исходника.
 
-    Прежде модели давали один кадр из середины, да ещё ужатый до 240 точек
-    (27.11, ролик про ВВС четырёх стран: по нему модель написала «Си Цзиньпин
-    и самолёт, который не то, чем кажется»). По раскадровке в полный размер
-    она поняла ролик верно. Кадры — равномерно по длине: смена сцен на
-    динамичной нарезке даёт сотню склеек и ничего не выбирает.
-    Не вышло (ролик короче сетки) — один кадр из середины."""
+    Прежде была раскадровка — 16 кадров по 360 точек одной сеткой 4x4. Лиц
+    на ней не узнать, и модель городила сюжет по мелким картинкам (#17,
+    02.12: «OJO CLÍNICO DE SERIE» про ролик с Путиным, охраной и голубем, а
+    веб-чат DeepSeek по ОДНОМУ крупному кадру понял всё). Кадры теперь идут
+    одним сообщением, но отдельными картинками (`vision.ask` со списком).
+
+    Кадры — по одному, быстрым переходом к месту (`-ss` до `-i`), а не
+    фильтром fps по всему ролику: тот декодировал ролик целиком, и 27.11
+    падал «ffmpeg не уложился в 5 мин» — и монтаж вместе с ним. Не снялось
+    ничего — пустой список: текст тогда пишется по подписи."""
     duration = meta.get("duration") or 0
-    # Кадры — по одному, быстрым переходом к месту (`-ss` до `-i`), а не
-    # фильтром fps по всему ролику: тот декодировал ролик целиком, и 27.11
-    # раскадровка падала «ffmpeg не уложился в 5 мин» — и монтаж вместе с
-    # ней. Так время не зависит ни от длины, ни от тяжести исходника.
-    try:
-        board = _board_by_frames(path, ffmpeg, duration) if duration > 1 else b""
-    except MontageError:
-        board = b""
-    if board:
-        return board
-    # Не вышло — один кадр из середины; не вышел и он — пусто: текст тогда
-    # пишется по подписи, а монтаж из-за раскадровки не падает.
-    at = max(0.0, duration * 0.4)
-    try:
-        res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", path,
-                    "-frames:v", "1", "-vf", "scale=720:-2", "-f", "image2pipe", "-c:v", "png", "-"],
-                   BOARD_FRAME_SEC, step="кадр для модели")
-    except MontageError:
-        return b""
-    return res.stdout if res.stdout[:4] == b"\x89PNG" else b""
-
-
-BOARD_FRAME_SEC = 40              # на один кадр раскадровки
-BOARD_TOTAL_SEC = 180             # на всю раскадровку
-
-
-def _board_by_frames(path, ffmpeg, duration):
-    """Сетка 4x4 из кадров, снятых по одному. b"" — набралось меньше четырёх."""
-    import tempfile
-
-    tmp = tempfile.mkdtemp(prefix="pa_board_")
-    try:
-        got, deadline = 0, time.time() + BOARD_TOTAL_SEC
-        for i in range(BOARD_FRAMES):
-            if time.time() > deadline:
-                break
-            at = duration * (i + 0.5) / BOARD_FRAMES
-            name = os.path.join(tmp, f"f{got:02d}.png")
-            try:
-                _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", path,
-                      "-frames:v", "1", "-an", "-vf", "scale=360:-2,setsar=1", "-y", name],
-                     BOARD_FRAME_SEC, step="кадр раскадровки")
-            except MontageError:
-                continue
-            if os.path.exists(name) and os.path.getsize(name) > 0:
-                got += 1
-        if got < 4:
-            return b""
-        rows = (got + 3) // 4
-        for k in range(got, rows * 4):        # добить ряд последним кадром
-            shutil.copyfile(os.path.join(tmp, f"f{got - 1:02d}.png"), os.path.join(tmp, f"f{k:02d}.png"))
-        res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-framerate", "1",
-                    "-i", os.path.join(tmp, "f%02d.png"), "-vf", f"tile=4x{rows}", "-frames:v", "1",
-                    "-f", "image2pipe", "-c:v", "png", "-"], BOARD_FRAME_SEC, step="сетка раскадровки")
-        return res.stdout if res.stdout[:4] == b"\x89PNG" else b""
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    w, h = meta.get("w") or 0, meta.get("h") or 0
+    k = min(1.0, SHOT_SIDE / max(w, h)) if w and h else 1.0
+    size = (f"scale={max(2, int(w * k) // 2 * 2)}:{max(2, int(h * k) // 2 * 2)},setsar=1"
+            if w and h else "setsar=1")
+    times = [duration * (i + 0.5) / SHOTS for i in range(SHOTS)] if duration > 1 else [0.0]
+    out, deadline = [], time.time() + BOARD_TOTAL_SEC
+    for at in times:
+        if time.time() > deadline:
+            break
+        try:
+            res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", f"{at:.2f}", "-i", path,
+                        "-frames:v", "1", "-an", "-vf", size, "-f", "image2pipe", "-c:v", "png", "-"],
+                       BOARD_FRAME_SEC, step="кадр для модели")
+        except MontageError:
+            continue
+        if res.stdout[:4] == b"\x89PNG":
+            out.append(res.stdout)
+    return out
 
 
 def _color(value):
     return "0x" + str(value).lstrip("#").upper()
 
 
-def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, face=None):
+def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks=None):
     """Смонтировать ролик по шаблону в `out` (mp4, H.264 + AAC).
 
     Всё, что рисуется, кладётся в рабочую папку рядом с `out` и зовётся
@@ -764,9 +907,10 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, face=
     пришлось бы экранировать в два слоя, а текст заголовка идёт файлом
     (`textfile`, без разбора `%`), чтобы кавычки и запятые не ломали фильтр.
 
-    `hint()` — где съёмка по мнению модели (`detect_content`); `face()` — где
-    самое крупное лицо: спрашивается, только если ролик выше места между
-    плашками, и ролик сдвигается так, чтобы лицо не ушло под заголовок."""
+    `hint()` — где съёмка по мнению модели (`detect_content`); `marks()` —
+    где на кадрах наложенный текст и лица (`marks_hint`): текст у края
+    срезается, высокий ролик встаёт так, чтобы лица были между плашками, а
+    текст — под ними."""
     ffmpeg, ffprobe = tools
     meta = meta or probe(src, ffprobe, ffmpeg)
     width, height = tpl["size"]
@@ -776,6 +920,29 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, face=
                 if tpl["video"].get("crop_bars", True) else None)
     except MontageError:
         crop = None                 # поля не нашлись — монтируем без обрезки, а не падаем
+    seen = marks() if marks is not None else None
+    overlay = faces = []
+    part = 1.0
+    trim = (0.0, 0.0, False)
+    if seen:
+        # Каждая рамка — с одного кадра: на виду текста в среднем на кадр.
+        part = 1 / max(1, int(seen.get("frames") or 1))
+        share = [[*t[:4], t[4] if len(t) > 4 else 1.0] for t in seen.get("text") or []]
+        overlay = in_crop(share, meta, crop)
+        faces = in_crop(seen.get("faces") or [], meta, crop)
+        # Полосу с текстом режем только у невысокого ролика: высокий и так
+        # заходит под плашки, а срез сдвигал картинку вниз и резал головы
+        # (проба 03.12, Наполеон) — там текст прячет `place_marks`.
+        cw, ch = (crop[0], crop[1]) if crop else (meta["w"], meta["h"])
+        if fit_video(cw, ch, tpl)[1] <= tpl["video"]["max_height"]:
+            trim = text_trim(overlay, faces)
+        if trim[0] or trim[1]:
+            cw, ch, cx, cy = crop if crop else (meta["w"], meta["h"], 0, 0)
+            cut_t, cut_b = int(ch * trim[0]) // 2 * 2, int(ch * trim[1]) // 2 * 2
+            crop = (cw, (ch - cut_t - cut_b) // 2 * 2, cx, cy + cut_t)
+            overlay = in_crop(share, meta, crop)
+            faces = in_crop(seen.get("faces") or [], meta, crop)
+            overlay = [t for t in overlay if t[3] - t[1] > 0.01]     # полоса от срезанного — не текст
     cw, ch = (crop[0], crop[1]) if crop else (meta["w"], meta["h"])
     vw, vh, vx, vy = fit_video(cw, ch, tpl)
     size, lines = layout_title(title, tpl)
@@ -828,19 +995,23 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, face=
         if tops:
             bpad = round(badge["size"] * 0.8)
             regions.append((min(tops) - bpad, height))
-    # Высокий ролик: лицо — между плашками, а не под заголовком (29.11).
+    # Высокий ролик: лица — между плашками, чужой текст — под ними (29.11, 03.12).
     shifted = False
     window = (bases[-1] + round(size * 0.3) + pad if bases else 0,
               regions[-1][0] if badge and len(regions) > (1 if bases else 0) else height)
-    if face is not None and vh > tpl["video"]["max_height"] and window[1] - window[0] > 200:
-        box = face()
-        if box:
-            cy = crop[3] if crop else 0
-            y1 = max(0.0, (box[1] * meta["h"] - cy) / ch)
-            y2 = min(1.0, (box[3] * meta["h"] - cy) / ch)
-            if y2 - y1 > 0.01:
-                new = place_focus(vy, vh, (y1, y2), *window)
-                shifted, vy = new != vy, new
+    # Невысокий ролик стоит целиком между плашками: что не срезалось — на виду.
+    left = sum((t[3] - t[1]) * vh * (t[2] - t[0]) * part for t in overlay)
+    blocked, hit = trim[2] and left > 0, False
+    if (seen and (overlay or faces) and vh > tpl["video"]["max_height"]
+            and window[1] - window[0] > 200):
+        placed = place_marks(vy, vh, overlay, faces, *window, part=part)
+        shifted, vy = placed["y"] != vy, placed["y"]
+        left, hit = placed["left"], placed["hit"]
+        blocked = placed["blocked"] or (trim[2] and left > 0)
+        if bases:
+            regions[0] = (regions[0][0], regions[0][1] + placed["grow"][0])
+        if badge and len(regions) > (1 if bases else 0):
+            regions[-1] = (regions[-1][0] - placed["grow"][1], regions[-1][1])
     for top, bottom in regions:
         top, bottom = max(0, top), min(height, bottom)
         if bottom > top and top < vy + vh and bottom > vy:      # ролик под текстом
@@ -889,7 +1060,17 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, face=
         raise MontageError("ffmpeg не смонтировал: " + (" / ".join(tail) or f"код {res.returncode}"))
     shutil.rmtree(work, ignore_errors=True)
     return {"size": size, "lines": lines, "video": (vw, vh, vx, vy), "meta": meta,
-            "crop": crop, "plates": len(plates), "shifted": shifted}
+            "crop": crop, "plates": len(plates), "shifted": shifted, "trim": trim[:2],
+            "text_left": round(left, 1), "blocked": blocked, "face_hit": hit}
+
+
+def layout_note(info):
+    """Пометка в «✅ готово», если чужой текст на видео закрыть не вышло."""
+    if not info or info.get("text_left", 0) < 20:    # ник или значок в углу — не в счёт
+        return ""
+    why = ("мешало лицо, его не закрываю" if info.get("blocked")
+           else "он поверх самой съёмки")
+    return f"⚠️ Чужой текст на видео закрыл не весь — {why}."
 
 
 # ------------------------------------------------------------------- тексты
@@ -898,16 +1079,21 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, face=
 # всего ролика («что это, кто, в чём идея»), потом по разбору и подписи
 # автора пишет заголовок и описание. В один шаг по кадру она описывала
 # картинку («Си Цзиньпин и самолёт»), а не смысл ролика.
-LOOK = """Перед тобой раскадровка ВСЕГО ролика: кадры по порядку, слева направо и сверху вниз.
-{source}
-Разбери ролик целиком (не по одному кадру) и ответь по-русски, только JSON:
+#
+# 03.12: вместо сетки 4x4 — кадры отдельными картинками в полный размер
+# (`shots`), кто в кадре — отдельным вопросом (`who_hint`), и запрет
+# досочинять сюжет: по мелкой сетке модель связывала кадры выдуманной
+# историей (#17 «OJO CLÍNICO DE SERIE»).
+LOOK = """Перед тобой {count} кадров одного ролика — каждый отдельной картинкой, по порядку от начала до конца.
+{people}{source}
+Разбери ролик целиком: что на кадрах и в чём его идея. Опирайся на то, что видно, и на подпись: не придумывай событий и связей между кадрами, которых не видно. Ответь по-русски, только JSON:
 {{"kind": "новость | речь | нарезка/сравнение | юмор | другое",
   "people": ["кого узнал и по чему"],
   "on_screen": "текст на кадрах, если есть (ники и водяные знаки авторов не нужны)",
   "story": "что происходит от начала до конца, 2–3 фразы",
   "theme": "о чём ролик одной фразой — его идея, а не перечень кадров",
   "striking": "самое цепляющее в ролике",
-  "sure": "high | low — уверен ли, что понял ролик",
+  "sure": "high | low — low, только если не понял, что показано на кадрах (о скрытом смысле не гадай)",
   "unclear": "что осталось непонятным, или пусто"}}"""
 
 WRITE = """Ты редактор канала «{channel}». Пишешь на языке: {language}.
@@ -1235,15 +1421,15 @@ def on_published(file, caption):
         print(f"[монтаж] память шаблона: {type(e).__name__}: {e}", flush=True)
 
 
-def write_texts(tpl, source, author="", board=b"", user_title="", rejected=None, redo="all",
-                facts=None, keep=""):
+def write_texts(tpl, source, author="", board=(), user_title="", rejected=None, redo="all",
+                facts=None, keep="", people=""):
     """Заголовок и текст поста от модели — словарь: title (на видео, капсом),
     caption (заголовок, описание и хэштеги через пустую строку), variants
     (другие заголовки), title_ru и caption_ru (перевод для человека), theme и
     facts (что модель знала о ролике — для переделки без скачивания).
 
-    Шаг 1 — разбор раскадровки `board` (что за ролик и в чём его идея), шаг 2 —
-    текст по разбору и подписи автора. Модель не уверена, что поняла ролик,
+    Шаг 1 — разбор кадров `board` (что за ролик и в чём его идея; `people` —
+    кто в кадре, отдельным вопросом), шаг 2 — текст по разбору и подписи автора. Модель не уверена, что поняла ролик,
     а ни подписи, ни своего заголовка нет — MontageError с просьбой подсказать:
     выдуманный заголовок хуже вопроса. `facts` — готовый разбор и подпись из
     прошлого монтажа: тогда шаг 1 не нужен.
@@ -1260,14 +1446,17 @@ def write_texts(tpl, source, author="", board=b"", user_title="", rejected=None,
     source = source.strip()
     look = None
     if facts is None:
+        board = [board] if isinstance(board, bytes) else list(board or [])
+        board = [b for b in board if b]
         known = bool(source or user_title)
         if not known and not board:
             raise MontageError("у ролика нет ни подписи, ни кадра — не из чего писать заголовок")
         if board:
             hint = (f"Подпись автора ролика: «{source[:1500]}»" if source else "Подписи у ролика нет.")
+            who = (f"Кто в кадре — отдельный разбор крупных кадров: {people}\n" if people else "")
             look, why = _model_json(lambda: vision.ask(
-                board, LOOK.format(source=hint), max_tokens=900, temperature=0.2, timeout=180,
-                shrink=1), (0,) if known else TEXT_PAUSES)
+                board, LOOK.format(source=hint, count=len(board), people=who), max_tokens=900,
+                temperature=0.2, timeout=180, shrink=1), (0,) if known else TEXT_PAUSES)
             if look is None and not known:
                 raise MontageError(f"модель не разобрала ролик ({why})")
         if look and not known and str(look.get("sure", "")).strip().lower() == "low":
@@ -1275,7 +1464,7 @@ def write_texts(tpl, source, author="", board=b"", user_title="", rejected=None,
             raise MontageError("по кадрам не понял, о чём ролик" + (f" ({unclear})" if unclear else "")
                                + ", а подписи у него нет. Пришли ссылку ещё раз и рядом свой "
                                "заголовок — или видео файлом с парой слов в подписи: по ним напишу.")
-        lines = []
+        lines = [f"Кто в кадре (отдельный разбор крупных кадров): {people}"] if people else []
         if look:
             lines.append("Разбор по кадрам: " + json.dumps(
                 {k: v for k, v in look.items() if k not in ("sure", "unclear")}, ensure_ascii=False))
@@ -1791,26 +1980,24 @@ def _make(row, work, say):
         raise MontageError(f"скачалось не видео: {why}")
 
     meta = probe(path, tools[1], tools[0])
-    board = b"" if facts or own else storyboard(path, tools[0], meta)
-    if own:
-        texts = _own_texts(tpl, row["pick"], keep, row)
-    else:
-        texts = write_texts(tpl, source, author, board, user_title, rejected, redo=redo or "all",
-                            facts=facts, keep=keep)
-    title, caption = texts["title"], texts["caption"]
-
-    # Где съёмка и где лицо по мнению модели — спрашивается, только если
-    # нужно (ровных полей нет; ролик выше места между плашками). При переделке
+    # Где съёмка, где наложенный текст и лица по мнению модели. При переделке
     # заголовка — прошлые ответы: ролик выйдет в той же обрезке и на том же
     # месте, без лишних вопросов.
     asked = {}
     if facts:
         try:
             saved = json.loads(row["frame"] or "{}")
-            for k in ("frame", "face"):
-                asked[k] = tuple(saved[k]) if saved.get(k) else None
+            asked["frame"] = tuple(saved["frame"]) if saved.get("frame") else None
+            if isinstance(saved.get("marks"), dict):
+                asked["marks"] = saved["marks"]
         except (TypeError, ValueError, KeyError, IndexError, AttributeError):
             asked = {}
+    got = {}
+
+    def frames():
+        if "shots" not in got:
+            got["shots"] = shots(path, tools[0], meta)
+        return got["shots"]
 
     def ask(kind, fn):
         def once():
@@ -1819,10 +2006,20 @@ def _make(row, work, say):
             return asked[kind]
         return once
 
+    marks = ask("marks", lambda *a: marks_hint(frames()))
+    if own:
+        texts = _own_texts(tpl, row["pick"], keep, row)
+    else:
+        board = [] if facts else frames()
+        people = who_hint(board) if board else ""
+        texts = write_texts(tpl, source, author, board, user_title, rejected, redo=redo or "all",
+                            facts=facts, keep=keep, people=people)
+    title, caption = texts["title"], texts["caption"]
+
     out = os.path.join(work, "montage.mp4")
     cap = None if tb.max_download_mb() >= 2000 else CLOUD_UPLOAD_MB
-    render(path, title, tpl, out, tools, meta, cap_mb=cap,
-           hint=ask("frame", frame_hint), face=ask("face", face_hint))
+    info = render(path, title, tpl, out, tools, meta, cap_mb=cap,
+                  hint=ask("frame", frame_hint), marks=marks)
     texts["frame"] = json.dumps(asked) if any(asked.values()) else ""
     size_mb = os.path.getsize(out) / 1024 / 1024
     if cap and size_mb > 49.5:
@@ -1853,6 +2050,7 @@ def _make(row, work, say):
         else:
             note = (f"Прежнее видео из «{stock[2]}» удалить не смог (Telegram: {tb._why(res)}) — "
                     "удали вручную.")
+    note = "\n".join(n for n in (layout_note(info), note) if n)
     jobs.montage_set(row["id"], status="done", stock_msg=sent.get("message_id") or 0,
                      done_at=time.time(), title=title, caption=caption, pick="",
                      variants=json.dumps(texts["variants"], ensure_ascii=False),
