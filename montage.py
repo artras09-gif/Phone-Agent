@@ -449,11 +449,14 @@ FRAME_ASK = ("Это один кадр видео. Где на нём сама �
 # С 03.12 тем же вопросом — и наложенный текст: по одному лицу из середины
 # ролика плашка то оставляла чужой текст на виду, то закрывала лицо.
 MARKS_ASK = ("Это один кадр видео. Ответ только JSON: {\"text\": [[лево, верх, право, низ], ...], "
-             "\"faces\": [[лево, верх, право, низ], ...]} — рамки в процентах ширины и высоты кадра. "
+             "\"faces\": [[лево, верх, право, низ], ...], \"main\": [лево, верх, право, низ]} — "
+             "рамки в процентах ширины и высоты кадра. "
              "text — текст, НАЛОЖЕННЫЙ на видео при монтаже: заголовки, субтитры, подписи, ники и "
              "водяные знаки авторов, логотипы каналов; каждый блок текста — своей рамкой, плотно "
              "по буквам. Надписи, снятые камерой (вывески, одежда, экраны, номера машин), не нужны. "
              "faces — лица людей и персонажей: рамка каждого лица (только лицо и волосы, без тела). "
+             "main — одна рамка вокруг главного в кадре: того, на что смотрит зритель и ради чего "
+             "кадр снят (человек, животное, предмет, действие), плотно по нему, а не весь кадр. "
              "Чего нет — пустой список.")
 # «Кто в кадре» — отдельным вопросом по крупным кадрам с лицами, без подписи
 # автора (она бывает о другом и сбивает): веб-чат DeepSeek узнавал людей по
@@ -537,10 +540,14 @@ def marks_hint(frames):
     очередь, а разовый (титр вступления, инфографика) полосы не стоит.
     Каждый кадр — отдельным вопросом: все кадры одним сообщением модель
     размечает грубее (шагом 5 %), а по трём кадрам из восьми (проба 03.12)
-    не видно, где голова в остальное время."""
+    не видно, где голова в остальное время.
+
+    04.12 (голубь внизу кадра ушёл под подпись канала): ещё «главное» в
+    кадре. У кадров из `shots` известно время — тогда "by_frame": [{"at",
+    "faces", "main"}, ...]: по ним ролик встаёт в каждой сцене по-своему."""
     if not frames:
         return None
-    per, faces = [], []
+    per, faces, by_frame = [], [], []
     deadline = time.time() + MARKS_TOTAL_SEC     # сервис тормозит — хватит и части кадров
     for png in frames:
         if time.time() > deadline:
@@ -549,12 +556,21 @@ def marks_hint(frames):
         if data is None:
             continue
         per.append(_boxes(data.get("text"), 0.005))
-        faces += [list(b) for b in _boxes(data.get("faces"), 0.02)]
+        found = [list(b) for b in _boxes(data.get("faces"), 0.02)]
+        faces += found
+        main = data.get("main")
+        main = main[0] if isinstance(main, list) and main and isinstance(main[0], list) else main
+        main = look_box(main, 0.02)
+        if getattr(png, "at", None) is not None:
+            by_frame.append({"at": png.at, "faces": found, "main": list(main) if main else []})
     if not per:
         return None
     text = [[*b, round(sum(any(_covers(c, b) for c in other) for other in per) / len(per), 3)]
             for boxes in per for b in boxes]
-    return {"text": text, "faces": faces, "frames": len(per)}
+    got = {"text": text, "faces": faces, "frames": len(per)}
+    if by_frame:
+        got["by_frame"] = by_frame
+    return got
 
 
 def who_hint(frames):
@@ -640,6 +656,10 @@ TRIM_WIDE = 0.3      # заголовок или субтитры: текст ш
 TRIM_CHEAP = 0.15    # узкий текст (ник, значок) — только если полоса не глубже этого
 PLATE_GROW = 0.2     # плашки нарастают не больше чем на эту долю окна между ними
 PERSIST = 0.35       # текст хотя бы на такой доле кадров (3 из 8) — постоянный: ради него режем и растим
+MAIN_MAX = 0.8       # «главное» выше этой доли окна — почти весь кадр, окно по нему не ставим
+CUT_SCORE = 10       # scdet: насколько кадр не похож на прошлый (%), чтобы считаться склейкой
+CUT_QUIET = 0.5      # с: у склейки соседних скачков нет (вспышки, мелькание, тряска дают их пачкой)
+CUT_EDGE = 0.3       # с от начала и конца ролика — не склейка
 
 
 def in_crop(boxes, meta, crop):
@@ -685,12 +705,17 @@ def text_trim(texts, faces):
     return round(top, 4), round(bottom, 4), blocked
 
 
-def place_marks(vy, vh, texts, faces, top, bottom, part=1.0):
+def place_marks(vy, vh, texts, faces, top, bottom, part=1.0, mains=()):
     """Высокий ролик видно только между плашками (`top`..`bottom`). Подбираем
     его y и насколько нарастить плашки (сверху, снизу — не больше PLATE_GROW
-    окна и никогда на лицо): лица (рамки в долях ролика) — в окне, наложенный
-    текст — под плашками. Что важнее, по порядку: не закрыть лицо, закрыть
-    текст, запас вокруг лица, плашки поменьше, сдвиг поменьше.
+    окна и никогда на лицо и главное): лица (рамки в долях ролика) — в окне,
+    наложенный текст — под плашками. Что важнее, по порядку: не закрыть лицо,
+    (если есть главное — запас вокруг лица), не закрыть главное (`mains`),
+    запас вокруг главного, закрыть текст, запас вокруг лица, плашки поменьше,
+    сдвиг поменьше.
+
+    Главное (04.12: голубь внизу кадра, лиц в сцене нет — ушёл под подпись
+    канала) выше MAIN_MAX окна — «весь кадр», не в счёт: окно держат лица.
 
     Пятое число рамки текста — доля кадров, где на этом месте есть текст:
     ради разового текста плашки не растут. `part` — сколько весит одна рамка
@@ -701,15 +726,21 @@ def place_marks(vy, vh, texts, faces, top, bottom, part=1.0):
     закрыть, но мешало лицо, "hit": лицо всё равно под плашкой}."""
     grow = int((bottom - top) * PLATE_GROW)
     margin = max(16, int((bottom - top) * 0.04))
+    mains = [m for m in mains if (m[3] - m[1]) * vh <= MAIN_MAX * (bottom - top)]
     lo, hi = sorted((top, bottom - vh))
     best = None
+
+    def out(spans, pad):                     # сколько точек рамок за окном (с запасом `pad`)
+        return sum(max(0.0, min(f2, top + pad) - f1) + max(0.0, f2 - max(f1, bottom - pad))
+                   for f1, f2 in spans)
+
     for y in sorted(set(range(lo + lo % 2, hi + 1, 2)) | {vy}):
         fs = [(y + f[1] * vh, y + f[3] * vh) for f in faces]
-        hit = sum(max(0.0, min(f2, top) - f1) + max(0.0, f2 - max(f1, bottom)) for f1, f2 in fs)
-        near = sum(max(0.0, min(f2, top + margin) - f1) + max(0.0, f2 - max(f1, bottom - margin))
-                   for f1, f2 in fs)
-        room_t = max(0, min(grow, int(min((f1 for f1, _ in fs), default=1e9) - margin - top)))
-        room_b = max(0, min(grow, int(bottom - margin - max((f2 for _, f2 in fs), default=-1e9))))
+        ms = [(y + m[1] * vh, y + m[3] * vh) for m in mains]
+        hit, near = out(fs, 0), out(fs, margin)
+        keep = fs + ms                           # плашки на них не растут
+        room_t = max(0, min(grow, int(min((f1 for f1, _ in keep), default=1e9) - margin - top)))
+        room_b = max(0, min(grow, int(bottom - margin - max((f2 for _, f2 in keep), default=-1e9))))
         g_t = g_b = 0
         left = 0.0
         for x1, y1, x2, y2, *share in texts:
@@ -724,7 +755,10 @@ def place_marks(vy, vh, texts, faces, top, bottom, part=1.0):
                 g_b = max(g_b, need_b)
             else:
                 left += (min(t2, bottom) - max(t1, top)) * (x2 - x1) * part
-        score = (round(hit), round(left), round(near), g_t + g_b, abs(y - vy))
+        # Есть главное — запас вокруг лица важнее него: голову к плашке ради
+        # края голубя не прижимаем. Без главного — порядок прежний.
+        score = (round(hit), round(near) if mains else 0, round(out(ms, 0)), round(out(ms, margin)),
+                 round(left), round(near), g_t + g_b, abs(y - vy))
         if best is None or score < best[0]:
             best = (score, {"y": y, "grow": (g_t, g_b), "left": round(left, 1), "hit": hit > 0})
     res = best[1]
@@ -732,6 +766,50 @@ def place_marks(vy, vh, texts, faces, top, bottom, part=1.0):
     res["blocked"] = bool(res["left"] and faces
                           and place_marks(vy, vh, texts, [], top, bottom, part)["left"] < res["left"])
     return res
+
+
+def place_scenes(cuts, frames, vy, vh, texts, top, bottom, part, whole):
+    """Своё место высокого ролика в каждой сцене (04.12): одно на весь ролик
+    ставилось по лицам из первой сцены, и голубь из второй, где лиц нет,
+    ушёл под подпись канала. `cuts` — склейки (секунды), `frames` —
+    [{"at", "faces", "main"}] в долях ролика; сцена без разобранного кадра —
+    `whole` (место на весь ролик). На склейке картинка меняется целиком —
+    сдвиг там не виден.
+
+    Возвращает [(с какой секунды, место как у `place_marks`)]; соседние
+    одинаковые склеены — одна запись значит одно место на весь ролик."""
+    out = []
+    for a, b in zip([0.0] + list(cuts), list(cuts) + [float("inf")]):
+        inside = [f for f in frames if a <= f["at"] < b]
+        got = (place_marks(vy, vh, texts, [x for f in inside for x in f["faces"]], top, bottom, part,
+                           mains=[f["main"] for f in inside if f["main"]]) if inside else whole)
+        if not out or (out[-1][1]["y"], out[-1][1]["grow"]) != (got["y"], got["grow"]):
+            out.append((a, got))
+    return out
+
+
+def scene_cuts(path, ffmpeg, meta, crop=None):
+    """Склейки ролика (секунды) — только уверенные: ffmpeg `scdet` по полосе
+    съёмки (`crop`), скачок без соседей ближе CUT_QUIET. Вспышки и мелькание
+    дают скачки пачкой (клип с Си, 04.12: десятки подряд) — это не склейки.
+    Не вышло — пусто: ролик стоит на одном месте, как раньше."""
+    chain = f"scale={meta['w']}:{meta['h']},setsar=1,"
+    if crop:
+        chain += f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]},"
+    try:
+        res = _run([ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-i", path, "-an", "-sn", "-dn",
+                    "-vf", chain + f"scale=160:-2,scdet=threshold={CUT_SCORE}", "-f", "null", "-"],
+                   max(60, int((meta.get("duration") or 0) * 2)), step="склейки")
+    except MontageError:
+        return []
+    if res.returncode != 0:
+        return []
+    jumps = [float(t) for t in re.findall(r"lavfi\.scd\.time: ([\d.]+)",
+                                          res.stderr.decode("utf-8", "replace"))]
+    end = meta.get("duration") or 0
+    return [t for i, t in enumerate(jumps)
+            if CUT_EDGE < t < end - CUT_EDGE
+            and all(abs(t - o) > CUT_QUIET for j, o in enumerate(jumps) if j != i)]
 
 
 def detect_content(path, ffmpeg, meta, hint=None):
@@ -860,6 +938,12 @@ BOARD_FRAME_SEC = 40              # на один кадр
 BOARD_TOTAL_SEC = 180             # на все кадры
 
 
+class Shot(bytes):
+    """Кадр PNG для модели и `at` — его секунда в ролике (по ней рамки кадра
+    относятся к своей сцене)."""
+    at = None
+
+
 def shots(path, ffmpeg, meta):
     """Кадры всего ролика для модели: до SHOTS картинок PNG по порядку,
     равномерно по длине, каждая в полном размере исходника.
@@ -891,7 +975,9 @@ def shots(path, ffmpeg, meta):
         except MontageError:
             continue
         if res.stdout[:4] == b"\x89PNG":
-            out.append(res.stdout)
+            png = Shot(res.stdout)
+            png.at = round(at, 3)
+            out.append(png)
     return out
 
 
@@ -917,6 +1003,7 @@ SPEECH_QUEUE = 20      # секунд звука за проход whisper: дл
 SPEECH_LINE = 40       # знаков во фразе распознавания: короче — точнее время на экране
 SPEECH_FACTS = 3000    # знаков речи в разбор ролика
 SUBS_BATCH = 60        # фраз в одном вопросе о переводе
+NOT_VOICE = ("song", "none")   # разбор кадров: звучит не речь — субтитров нет (04.12: слова песни под нарезкой)
 NOT_SPEECH = re.compile(r"^[\W_]*$|^\s*[\[(*♪♫《「『].*[\])*♪♫》」』]\s*$")   # «♪», «[Music]», «(музыка)», «《新鮮》»
 # Что whisper «слышит» в музыке и тишине — подписи из своих учебных субтитров.
 HALLUCINATED = re.compile(r"字幕|subtit|субтитр|спасибо за просмотр|продолжение следует|"
@@ -1029,8 +1116,12 @@ def transcribe(path, ffmpeg, meta, work, say=None):
 
 
 def _looped(text, times=3):
-    """Одни и те же 2–4 слова подряд `times` раз — так whisper «поёт» по кругу."""
+    """Одни и те же 2–4 слова подряд `times` раз — так whisper «поёт» по кругу.
+    Одно слово — от пяти раз («Один, один, один, один, один», 04.12): «No, no,
+    no» и «muy, muy» — живая речь."""
     words = re.findall(r"\w+", text.lower())
+    if any(len(set(words[i:i + 5])) == 1 for i in range(len(words) - 4)):
+        return True
     for n in (2, 3, 4):
         for i in range(len(words) - n * times + 1):
             if all(words[i:i + n] == words[i + k * n:i + (k + 1) * n] for k in range(1, times)):
@@ -1187,6 +1278,19 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
             overlay = in_crop(share, meta, crop)
             faces = in_crop(seen.get("faces") or [], meta, crop)
             overlay = [t for t in overlay if t[3] - t[1] > 0.01]     # полоса от срезанного — не текст
+    # Лица и главное по кадрам — со временем кадра: для места в каждой сцене.
+    # Главное — только в кадре без лиц: где люди, окно держат лица (подкаст
+    # 04.12: «главное» — человек со столом — поднимало ролик, и из-под плашки
+    # вылезали чужие субтитры).
+    by_frame = []
+    for f in (seen or {}).get("by_frame") or []:
+        try:
+            people = in_crop(f.get("faces") or [], meta, crop)
+            main = in_crop([f["main"]], meta, crop) if f.get("main") and not people else []
+            by_frame.append({"at": float(f["at"]), "faces": people, "main": main[0] if main else ()})
+        except (TypeError, ValueError, KeyError, IndexError):
+            continue
+    mains = [f["main"] for f in by_frame if f["main"]]
     cw, ch = (crop[0], crop[1]) if crop else (meta["w"], meta["h"])
     vw, vh, vx, vy = fit_video(cw, ch, tpl)
     size, lines = layout_title(title, tpl)
@@ -1239,28 +1343,53 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
         if tops:
             bpad = round(badge["size"] * 0.8)
             regions.append((min(tops) - bpad, height))
-    # Высокий ролик: лица — между плашками, чужой текст — под ними (29.11, 03.12).
+    # Высокий ролик: лица — между плашками, чужой текст — под ними (29.11, 03.12),
+    # и в каждой сцене своё место — по её лицам и главному (04.12, голубь).
     shifted = False
+    has_floor = bool(badge) and len(regions) > (1 if bases else 0)     # плашка подписи канала
     window = (bases[-1] + round(size * 0.3) + pad if bases else 0,
-              regions[-1][0] if badge and len(regions) > (1 if bases else 0) else height)
+              regions[-1][0] if has_floor else height)
     # Невысокий ролик стоит целиком между плашками: что не срезалось — на виду.
     left = sum((t[3] - t[1]) * vh * (t[2] - t[0]) * part for t in overlay)
     blocked, hit = trim[2] and left > 0, False
-    if (seen and (overlay or faces) and vh > tpl["video"]["max_height"]
+    scenes = [(0.0, vy, (0, 0))]        # (с какой секунды, y ролика, рост плашек сверху и снизу)
+    if (seen and (overlay or faces or mains) and vh > tpl["video"]["max_height"]
             and window[1] - window[0] > 200):
-        placed = place_marks(vy, vh, overlay, faces, *window, part=part)
-        shifted, vy = placed["y"] != vy, placed["y"]
-        left, hit = placed["left"], placed["hit"]
-        blocked = placed["blocked"] or (trim[2] and left > 0)
+        placed = place_marks(vy, vh, overlay, faces, *window, part=part, mains=mains)
+        layout = [(0.0, placed)]
+        if len(by_frame) > 1:
+            cuts = scene_cuts(src, ffmpeg, meta, crop)
+            if cuts:
+                layout = place_scenes(cuts, by_frame, vy, vh, overlay, *window, part, placed)
+        shifted = any(p["y"] != vy for _, p in layout)
+        scenes = [(a, p["y"], p["grow"]) for a, p in layout]
+        vy = scenes[0][1]
+        # По сценам — худшее: сколько текста на виду, лицо под плашкой.
+        left = max(p["left"] for _, p in layout)
+        hit = any(p["hit"] for _, p in layout)
+        blocked = any(p["blocked"] for _, p in layout) or (trim[2] and left > 0)
+    floor = height
+    for i, (start, y, (g_t, g_b)) in enumerate(scenes):
+        # Сцен несколько — у каждой свои плашки, только в её время.
+        when = ""
+        if len(scenes) > 1:
+            when = f"gte(t,{start:.3f})" + (f"*lt(t,{scenes[i + 1][0]:.3f})" if i + 1 < len(scenes) else "")
+            when = f":enable='{when}'"
+        regs = list(regions)
         if bases:
-            regions[0] = (regions[0][0], regions[0][1] + placed["grow"][0])
-        if badge and len(regions) > (1 if bases else 0):
-            regions[-1] = (regions[-1][0] - placed["grow"][1], regions[-1][1])
-    for top, bottom in regions:
-        top, bottom = max(0, top), min(height, bottom)
-        if bottom > top and top < vy + vh and bottom > vy:      # ролик под текстом
-            plates.append(f"drawbox=x=0:y={top}:w={width}:h={bottom - top}:"
-                          f"color={_color(tpl.get('background', '#000000'))}:t=fill")
+            regs[0] = (regs[0][0], regs[0][1] + g_t)
+        if has_floor:
+            regs[-1] = (regs[-1][0] - g_b, regs[-1][1])
+            floor = min(floor, regs[-1][0])
+        for top, bottom in regs:
+            top, bottom = max(0, top), min(height, bottom)
+            if bottom > top and top < y + vh and bottom > y:      # ролик под текстом
+                plates.append(f"drawbox=x=0:y={top}:w={width}:h={bottom - top}:"
+                              f"color={_color(tpl.get('background', '#000000'))}:t=fill{when}")
+    ypos = str(scenes[-1][1])           # y ролика по времени: на склейке — место новой сцены
+    for i in range(len(scenes) - 2, -1, -1):
+        ypos = f"if(lt(t,{scenes[i + 1][0]:.3f}),{scenes[i][1]},{ypos})"
+    ypos = f"'{ypos}'" if len(scenes) > 1 else ypos
 
     # Субтитры (04.12): под роликом, если до подписи канала хватает места на
     # все строки, — так они не закрывают съёмку; иначе — на нижней части
@@ -1273,8 +1402,7 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
         pieces = sub_pieces(subs, sfont, ssize, int(st.get("max_width", 940)), most,
                             tuple(t.get("glue", ())))
         margin = round(ssize * 0.35)
-        floor = regions[-1][0] if badge and len(regions) > (1 if bases else 0) else height
-        shown = min(vy + vh, floor)                    # низ видимой части ролика
+        shown = min(min(y + vh, floor) for _, y, _ in scenes)     # низ видимой части ролика
         below = shown + margin
         need = (most - 1) * step + round(ssize * 1.05)     # все строки с хвостами букв
         sub_at = "под видео" if floor - below - margin // 2 >= need else "на видео"
@@ -1300,7 +1428,7 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
                  f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]}," if crop else "")
     graph = [f"color=c={_color(tpl.get('background', '#000000'))}:s={width}x{height}:r={fps}[bg]",
              f"[0:v]{src_chain}scale={vw}:{vh}:flags=lanczos,setsar=1,fps={fps}[v]",
-             f"[bg][v]overlay={vx}:{vy}:shortest=1" + "".join("," + p for p in plates) + "[s0]"]
+             f"[bg][v]overlay=x={vx}:y={ypos}:shortest=1" + "".join("," + p for p in plates) + "[s0]"]
     inputs = ["-i", src]
     last = "s0"
     if badge.get("image"):
@@ -1340,7 +1468,7 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
     return {"size": size, "lines": lines, "video": (vw, vh, vx, vy), "meta": meta,
             "crop": crop, "plates": len(plates), "shifted": shifted, "trim": trim[:2],
             "text_left": round(left, 1), "blocked": blocked, "face_hit": hit,
-            "subs": len(pieces), "subs_at": sub_at}
+            "subs": len(pieces), "subs_at": sub_at, "scenes": len(scenes)}
 
 
 def layout_note(info):
@@ -1372,7 +1500,8 @@ LOOK = """Перед тобой {count} кадров одного ролика �
   "story": "что происходит от начала до конца, 2–3 фразы",
   "theme": "о чём ролик одной фразой — его идея, а не перечень кадров",
   "striking": "самое цепляющее в ролике",
-  "sure": "high | low — low, только если не понял, что показано на кадрах (о скрытом смысле не гадай)",
+  "voice": "что звучит, судя по распознанному тексту и кадрам: speech — люди говорят (в кадре или за кадром: интервью, речь, диалог, рассказ) | song — песня или музыка со словами (слова не относятся к тому, что видно, повторы, рифма, ролик-нарезка под трек) | none — речь не распознана или текст не похож ни на то, ни на другое",
+  "sure": "high | low — low, только если не понял, что показано на кадрах (о скрытом смысле и о том, как звук связан с кадрами, не гадай)",
   "unclear": "что осталось непонятным, или пусто"}}"""
 
 WRITE = """Ты редактор канала «{channel}». Пишешь на языке: {language}.
@@ -1724,7 +1853,7 @@ def write_texts(tpl, source, author="", board=(), user_title="", rejected=None, 
     tx = tpl["texts"]
     font = Font.get(os.path.join(tpl["dir"], tpl["title"]["font"]))
     source = source.strip()
-    look = None
+    look, voice = None, ""
     if facts is None:
         board = [board] if isinstance(board, bytes) else list(board or [])
         board = [b for b in board if b]
@@ -1735,7 +1864,10 @@ def write_texts(tpl, source, author="", board=(), user_title="", rejected=None, 
         if board:
             hint = (f"Подпись автора ролика: «{source[:1500]}»" if source else "Подписи у ролика нет.")
             if speech:
-                hint += f"\nЧто говорят в ролике (речь распознана автоматически): «{speech}»"
+                # Не «что говорят»: слова песни под нарезкой модель сверяла с
+                # кадрами и не понимала ролик (04.12, голубь).
+                hint += (f"\nЗвук ролика, распознан автоматически — это может быть речь людей, а может "
+                         f"быть песня: «{speech}»")
             who = (f"Кто в кадре — отдельный разбор крупных кадров: {people}\n" if people else "")
             look, why = _model_json(lambda: vision.ask(
                 board, LOOK.format(source=hint, count=len(board), people=who), max_tokens=900,
@@ -1747,10 +1879,19 @@ def write_texts(tpl, source, author="", board=(), user_title="", rejected=None, 
             raise MontageError("по кадрам не понял, о чём ролик" + (f" ({unclear})" if unclear else "")
                                + ", а подписи у него нет. Пришли ссылку ещё раз и рядом свой "
                                "заголовок — или видео файлом с парой слов в подписи: по ним напишу.")
+        # Песня под нарезку (04.12, голубь): слова трека — не то, что говорят
+        # в ролике; ни в субтитры, ни в разбор для заголовка.
+        voice = str((look or {}).get("voice") or "").strip().lower() if speech else ""
+        voice = voice if voice in ("speech", "song", "none") else ""
+        if voice in NOT_VOICE:
+            speech = ""
         lines = [f"Кто в кадре (отдельный разбор крупных кадров): {people}"] if people else []
         if look:
             lines.append("Разбор по кадрам: " + json.dumps(
-                {k: v for k, v in look.items() if k not in ("sure", "unclear")}, ensure_ascii=False))
+                {k: v for k, v in look.items() if k not in ("sure", "unclear", "voice")},
+                ensure_ascii=False))
+        if voice == "song":
+            lines.append("Звучит песня или музыка — речи в ролике нет.")
         if speech:
             lines.append(f"Что говорят в ролике (речь распознана автоматически, в именах бывают "
                          f"ошибки — сверяй с надписями на экране): «{speech}»")
@@ -1835,7 +1976,7 @@ def write_texts(tpl, source, author="", board=(), user_title="", rejected=None, 
                 variants.append(v)
         return {"title": title, "caption": caption, "variants": variants[:MAX_VARIANTS],
                 "title_ru": _plain(data.get("title_ru")), "caption_ru": _plain(data.get("caption_ru")),
-                "theme": str((look or {}).get("theme") or "")[:200], "facts": facts}
+                "theme": str((look or {}).get("theme") or "")[:200], "facts": facts, "voice": voice}
     raise MontageError(f"модель не написала заголовок и описание ({why})")
 
 
@@ -2279,6 +2420,8 @@ def _make(row, work, say):
             for kind in ("speech", "subs"):                # речь и перевод — те же
                 if isinstance(saved.get(kind), list):
                     asked[kind] = saved[kind]
+            if saved.get("voice") in ("speech", "song", "none"):     # песня осталась песней
+                asked["voice"] = saved["voice"]
         except (TypeError, ValueError, KeyError, IndexError, AttributeError):
             asked = {}
     got = {}
@@ -2312,7 +2455,13 @@ def _make(row, work, say):
         texts = write_texts(tpl, source, author, board, user_title, rejected, redo=redo or "all",
                             facts=facts, keep=keep, people=people, speech=speech_text(speech))
     title, caption = texts["title"], texts["caption"]
-    if speech:
+    voice = texts.get("voice") or asked.get("voice") or ""
+    if speech and voice:
+        asked["voice"] = voice
+    if speech and voice in NOT_VOICE:
+        sub_note = ("🎵 Субтитры не делал: в ролике песня или музыка, а не речь." if voice == "song"
+                    else "Субтитры не делал: распознанный текст не похож на речь.")
+    elif speech:
         try:
             subs = ask("subs", lambda *a: translate_subs(
                 speech, tpl, texts.get("facts") or row["facts"] or ""))()

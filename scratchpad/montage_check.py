@@ -256,6 +256,24 @@ say(got == {"text": [[0.05, 0.04, 0.95, 0.12, 0.333], [0.12, 0.84, 0.88, 0.91, 0
 say(montage._covers((0.7, 0.2, 0.93, 0.26), (0.0, 0.14, 1.0, 0.28)) is False
     and montage._covers((0.0, 0.14, 1.0, 0.28), (0.7, 0.2, 0.93, 0.26)) is True,
     "ник под строкой титра титр постоянным не делает, а титр поверх ника — ник «есть»")
+say("main" in shots_asked[0][1] and "животное" in shots_asked[0][1],
+    "по кадру спрашивается и главное в нём (04.12, голубь)")
+
+
+def shot(data, at):
+    s = montage.Shot(data)
+    s.at = at
+    return s
+
+
+per_frame = {b"G0": {"text": [], "faces": [[30, 10, 50, 25]], "main": [[0, 20, 100, 90]]},
+             b"G1": {"text": [], "faces": [], "main": [64, 66, 80, 74]},
+             b"G2": {"text": [], "faces": [], "main": "голубь"}}
+got = montage.marks_hint([shot(b"G0", 1.25), shot(b"G1", 8.1), shot(b"G2", 9.3)])
+say(got["by_frame"] == [{"at": 1.25, "faces": [[0.3, 0.1, 0.5, 0.25]], "main": [0.0, 0.2, 1.0, 0.9]},
+                        {"at": 8.1, "faces": [], "main": [0.64, 0.66, 0.8, 0.74]},
+                        {"at": 9.3, "faces": [], "main": []}],
+    f"у кадров со временем — лица и главное по кадру (рамка и списком в списке, мусор — пусто): {got['by_frame']}")
 montage._ask_png = lambda png, prompt, tokens=300: None
 say(montage.marks_hint([b"F0", b"F1"]) is None, "модель не ответила ни по одному кадру — None, монтаж как раньше")
 who_asked = []
@@ -307,6 +325,33 @@ say(not got["hit"] and got["left"] > 0 and got["blocked"],
 got = montage.place_marks(0, 1920, [(0.1, 0.40, 0.9, 0.46)], [], W1, W2)
 say(got["left"] == 0 and max(got["grow"]) <= int((W2 - W1) * montage.PLATE_GROW),
     f"лиц нет — текст закрыт сдвигом и плашкой не больше {montage.PLATE_GROW:.0%} окна: {got}")
+# 04.12, голубь: ролик 1322 в окне 698..1444, лиц нет, главное — внизу кадра.
+PIGEON = (0.64, 0.80, 0.80, 0.89)
+got = montage.place_marks(299, 1322, [(0.12, 0.0, 0.88, 0.15, 1.0)], [], 698, 1444, mains=[PIGEON])
+p1, p2 = got["y"] + PIGEON[1] * 1322, got["y"] + PIGEON[3] * 1322
+say(p1 >= 698 + got["grow"][0] and p2 <= 1444 - got["grow"][1] - 16,
+    f"главное внизу кадра — ролик поднят, главное в окне с запасом: y {got['y']}, голубь {p1:.0f}..{p2:.0f}")
+got = montage.place_marks(299, 1322, [], [(0.3, 0.2, 0.45, 0.32)], 698, 1444, mains=[PIGEON])
+f1 = got["y"] + 0.2 * 1322
+say(f1 >= 698 + max(16, int((1444 - 698) * 0.04)) and not got["hit"],
+    f"лицо и главное не влезают вместе — лицо важнее, и не прижато к плашке: y {got['y']}")
+got = montage.place_marks(299, 1322, [], [(0.3, 0.2, 0.45, 0.32)], 698, 1444, mains=[(0.0, 0.1, 1.0, 0.95)])
+same = montage.place_marks(299, 1322, [], [(0.3, 0.2, 0.45, 0.32)], 698, 1444)
+say(got == same, "главное «почти весь кадр» — не в счёт, окно по лицам как раньше")
+whole = montage.place_marks(299, 1322, [], [(0.3, 0.2, 0.45, 0.32)], 698, 1444, mains=[PIGEON])
+frames_at = [{"at": 1.0, "faces": [(0.3, 0.2, 0.45, 0.32)], "main": ()},
+             {"at": 5.0, "faces": [(0.3, 0.2, 0.45, 0.32)], "main": (0.0, 0.1, 1.0, 0.95)},
+             {"at": 8.0, "faces": [], "main": PIGEON}]
+got = montage.place_scenes([6.6], frames_at, 299, 1322, [], 698, 1444, 1 / 3, whole)
+y1, y2 = got[0][1]["y"], got[-1][1]["y"]
+say(len(got) == 2 and got[1][0] == 6.6 and y1 + 0.2 * 1322 >= 698 and y2 + PIGEON[3] * 1322 <= 1444 - 16,
+    f"две сцены — у каждой своё место: до 6,6 с по лицу (y {y1}), после — по голубю (y {y2})")
+centre = montage.place_marks(299, 1322, [], [], 698, 1444)
+got = montage.place_scenes([3.0, 6.6], frames_at[:1] + frames_at[2:], 299, 1322, [], 698, 1444, 1 / 2, centre)
+say([a for a, _ in got] == [0.0, 3.0, 6.6] and got[1][1] is centre,
+    f"сцена без разобранного кадра — место на весь ролик: {[(a, p['y']) for a, p in got]}")
+got = montage.place_scenes([6.6], frames_at[:2], 299, 1322, [], 698, 1444, 1 / 2, whole)
+say(len(got) == 1, "место во всех сценах одно — одна запись, ролик не дёргается")
 say(montage.layout_note({"text_left": 30, "blocked": True}).endswith("мешало лицо, его не закрываю.")
     and montage.layout_note({"text_left": 30}).endswith("он поверх самой съёмки.")
     and montage.layout_note({"text_left": 12}) == "",
@@ -390,6 +435,9 @@ try:
 except montage.MontageError as e:
     say("речь не распознал" in str(e) and "boom" in str(e), f"сломалось — честная ошибка: {e}")
 montage.speech_models, montage._run = _saved_models, _saved_run
+say(montage._looped("Один, один, один, один, один") and montage._looped("Uno uno uno uno uno uno")
+    and not montage._looped("No, no, no, no, sir.") and not montage._looped("Muy, muy importante."),
+    "одно слово пять раз подряд — whisper поёт по кругу (04.12, голубь); «no, no, no, no» — речь")
 say(montage.speech_text([[0, 1, "uno"], [1, 2, "dos"]]) == "uno dos"
     and montage.speech_text([[0, 1, "палка " * 2000]]).endswith(" …"),
     "речь в разбор — одной строкой, длинная обрезана по слову")
@@ -587,9 +635,26 @@ say(montage._avoided("desaparece", ["aparece"]) == [], "«aparece» не лов�
 asked.clear()
 answers.update(look=LOOK_OK, write=[dict(GOOD)])
 out = montage.write_texts(tpl, "", "", b"PNG", "", speech="What was the first clue, Sherlock?")
-say("Что говорят в ролике" in asked[0][1] and "Sherlock" in asked[0][1]
+say("Звук ролика" in asked[0][1] and "может быть песня" in asked[0][1] and "Sherlock" in asked[0][1]
     and "Что говорят в ролике" in out["facts"] and "Sherlock" in asked[1][1],
-    "распознанная речь — в разборе кадров и в фактах для заголовка и описания")
+    "распознанный звук — в разборе кадров (речь или песня — решает разбор), речь — в фактах для текста")
+say(out["voice"] == "", f"разбор не сказал, что звучит, — как раньше, речь: {out['voice']!r}")
+say('"voice"' in asked[0][1] and "song" in asked[0][1], "разбор кадров спрашивает, речь звучит или песня")
+asked.clear()
+answers.update(look=dict(LOOK_OK, voice="song"), write=[dict(GOOD)])
+out = montage.write_texts(tpl, "", "", b"PNG", "", speech="Сама не знаю, сердце бьётся, а чего?")
+say(out["voice"] == "song" and "сердце" not in out["facts"] and "сердце" not in asked[1][1]
+    and "Звучит песня" in out["facts"] and '"voice"' not in out["facts"],
+    "звучит песня (04.12, нарезка под трек) — слова песни не идут в текст как «что говорят»")
+asked.clear()
+answers.update(look=dict(LOOK_OK, voice="speech"), write=[dict(GOOD)])
+out = montage.write_texts(tpl, "", "", b"PNG", "", speech="What was the first clue, Sherlock?")
+say(out["voice"] == "speech" and "Sherlock" in out["facts"], "речь — речь, как раньше")
+asked.clear()
+answers.update(look=dict(LOOK_OK, voice="song"), write=[dict(GOOD)])
+out = montage.write_texts(tpl, "", "", b"PNG", "")
+say(out["voice"] == "" and "Звучит песня" not in out["facts"],
+    "речь не распознана — про песню и не спрашиваем: субтитров нет и так")
 
 asked.clear()
 answers.update(write=[dict(GOOD)])
@@ -920,7 +985,8 @@ def fake_texts(tpl_, source, author="", board=(), user_title="", rejected=None, 
             "caption": texts.get("next_caption") or "Kim recibe a Putin. #rusia",
             "variants": ["Otra idea | distinta", "Tercera | vía"],
             "title_ru": "Ким встречает Путина", "caption_ru": "Ким встречает Путина.",
-            "theme": "" if facts else "встреча Кима и Путина", "facts": facts or "РАЗБОР-1"}
+            "theme": "" if facts else "встреча Кима и Путина", "facts": facts or "РАЗБОР-1",
+            "voice": texts.pop("next_voice", "")}
 
 
 montage.write_texts = fake_texts
@@ -1054,6 +1120,25 @@ say(jobs.montage_get(file_task)["status"] == "done" and rendered_subs[-1] == []
     and "speech" not in json.loads(jobs.montage_get(file_task)["frame"] or "{}"),
     f"распознавание сломалось — ролик без субтитров, в «готово» сказано, в следующий раз попробует снова:\n{done_msg}")
 montage.transcribe = _good_speech
+
+# 04.12 (голубь): звучит песня — слова трека не субтитры.
+sent.clear()
+heard.clear()
+jobs.montage_set(file_task, status="queued", stock_msg=0, frame="", facts="")
+texts["next_voice"] = "song"
+montage.process(file_task)
+done_msg = next((s for s in sent if s.startswith(f"✅ #{file_task}")), "")
+saved = json.loads(jobs.montage_get(file_task)["frame"] or "{}")
+say(jobs.montage_get(file_task)["status"] == "done" and rendered_subs[-1] == []
+    and [h[0] for h in heard] == ["speech"] and "🎵 Субтитры не делал: в ролике песня" in done_msg
+    and saved.get("voice") == "song",
+    f"песня — субтитров нет, перевод не спрашивали, в «готово» сказано:\n{done_msg}")
+heard.clear()
+jobs.montage_set(file_task, status="queued", redo="title", pick="")
+montage.process(file_task)
+say(jobs.montage_get(file_task)["status"] == "done" and rendered_subs[-1] == [] and not heard
+    and texts["facts"] == "РАЗБОР-1",
+    "«🔄 Заголовок» у песни — по прошлому разбору, и субтитров снова нет")
 
 print("7в. «Не заходит»: другой текст или другой заголовок кнопкой")
 
@@ -1591,6 +1676,39 @@ if ff:
     info = montage.render(tall, "EL GESTO | QUE MANDA", tpl, out, (ff, fp), subs=said)
     say(info["subs_at"] == "на видео" and info["subs"] >= 2,
         f"высокий ролик — места под ним нет: субтитры на нижней части ролика")
+    # 04.12, голубь: склейки и своё место ролика в каждой сцене.
+    cut = os.path.join(tmp, "cut.mp4")
+    subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x404040:s=360x760:r=25:d=2",
+                    "-f", "lavfi", "-i", "color=c=0xA0A0A0:s=360x760:r=25:d=2", "-filter_complex",
+                    "[0:v][1:v]concat=n=2:v=1,drawbox=x=0:y=690:w=360:h=40:c=white:t=fill",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", cut], check=True)
+    cuts = montage.scene_cuts(cut, ff, montage.probe(cut, None, ff))
+    say(len(cuts) == 1 and abs(cuts[0] - 2.0) < 0.1, f"склейка найдена на своём месте: {cuts}")
+    flick = os.path.join(tmp, "flick.mp4")
+    subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x404040:s=360x760:r=25:d=3",
+                    "-vf", "drawbox=x=0:y=0:w=360:h=380:c=white:t=fill:enable='lt(mod(t,0.24),0.12)'",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", flick], check=True)
+    cuts = montage.scene_cuts(flick, ff, montage.probe(flick, None, ff))
+    say(cuts == [], f"мелькание (скачки пачкой) — не склейки: {cuts}")
+    flat = copy.deepcopy(tpl)
+    flat["video"]["crop_bars"] = False
+    two = {"text": [], "faces": [[0.3, 0.02, 0.6, 0.12]], "frames": 2,
+           "by_frame": [{"at": 1.0, "faces": [[0.3, 0.02, 0.6, 0.12]], "main": []},
+                        {"at": 3.0, "faces": [], "main": [0.4, 0.9, 0.6, 0.96]}]}
+    info = montage.render(cut, "EL GESTO | QUE MANDA", flat, out, (ff, fp), marks=lambda: two)
+    say(info["scenes"] == 2 and bright(gray(out, 1.0), 600, 1400) < 100
+        and bright(gray(out, 3.0), 600, 1400) > 240,
+        f"две сцены: в первой ролик по лицу наверху, во второй поднят — белая полоса внизу кадра видна")
+    one = dict(two, by_frame=two["by_frame"][:1])
+    info = montage.render(cut, "EL GESTO | QUE MANDA", flat, out, (ff, fp), marks=lambda: one)
+    say(info["scenes"] == 1 and bright(gray(out, 3.0), 600, 1400) < 240,
+        "разобран кадр одной сцены — место одно на весь ролик, как раньше")
+    with_face = json.loads(json.dumps(two))
+    with_face["by_frame"][1]["faces"] = [[0.3, 0.62, 0.6, 0.7]]     # с полосой влезли бы вместе
+    info = montage.render(cut, "EL GESTO | QUE MANDA", flat, out, (ff, fp), marks=lambda: with_face)
+    say(bright(gray(out, 3.0), 600, 1400) < 240,
+        "в кадре есть лицо — «главное» не в счёт, окно по лицу (подкаст 04.12: человек со столом "
+        "поднимал ролик, вылезали чужие субтитры)")
     if fp:
         kinds = subprocess.run([fp, "-v", "error", "-show_entries", "stream=codec_type", "-of",
                                 "csv=p=0", out], capture_output=True, text=True).stdout.split()
