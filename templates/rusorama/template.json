@@ -73,6 +73,16 @@
       "y actualidad internacional"
     ]
   },
+  "subtitles": {
+    "font": "Rubik-Bold.ttf",
+    "size": 56,
+    "line_height": 1.2,
+    "max_lines": 2,
+    "max_width": 940,
+    "color": "#FFFFFF",
+    "outline": 5,
+    "outline_color": "#000000"
+  },
   "texts": {
     "about": "канал о политике, истории и международных новостях для жителей Латинской Америки",
     "language": "испанский Латинской Америки (español latinoamericano), к читателю — на «tú»",

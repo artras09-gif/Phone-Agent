@@ -319,6 +319,131 @@ got = montage.frame_hint(os.devnull, "нет-такого-ffmpeg", {"duration": 
 say(got is None and not asked_frames, "кадр не снялся — модель не спрашиваем, монтаж идёт без подсказки")
 _v.ask = _saved_ask
 
+print("2г. Субтитры (04.12): речь → перевод на язык канала → куски на экране")
+say(tpl.get("subtitles", {}).get("font") == "Rubik-Bold.ttf", "у шаблона Rusorama субтитры включены")
+font_s = montage.Font.get(os.path.join(tpl["dir"], tpl["subtitles"]["font"]))
+got = montage.sub_pieces([[1.0, 3.0, "Hola, ¿qué tal?"]], font_s, 56, 940)
+say(got == [(1.0, 3.0, ["Hola, ¿qué tal?"])], f"короткая фраза — один кусок в одну строку: {got}")
+long_es = ("Le diste a la señora Huang acceso sin supervisión a tu teléfono y a tu computadora, "
+           "¿verdad que sí, señor director de la empresa?")
+got = montage.sub_pieces([[0.0, 10.0, long_es]], font_s, 56, 940)
+say(len(got) >= 2 and all(len(r) <= 2 for _, _, r in got) and got[0][0] == 0.0
+    and abs(got[-1][1] - 10.0) < 0.02 and all(abs(got[i][1] - got[i + 1][0]) < 0.02 for i in range(len(got) - 1))
+    and " ".join(" ".join(r) for _, _, r in got) == long_es,
+    f"длинная фраза — куски по 1–2 строки встык по времени, ни слова не потеряно: {got}")
+sizes = [len(" ".join(r)) for _, _, r in got]
+say(min(sizes) >= max(sizes) * 0.5, f"куски примерно равные, без хвостика из одного слова: {sizes}")
+say(all(font_s.width(line, 56) <= 940 for _, _, r in got for line in r), "ни одна строка не шире места")
+got = montage.sub_pieces([[0.0, 4.0, "Le diste a la señorita Wong, Alice Wong, sin supervisión"]], font_s, 56, 940)
+say(got == [(0.0, 4.0, ["Le diste a la señorita Wong,", "Alice Wong, sin supervisión"])],
+    f"две строки — ровные, перенос после запятой, а не «…Wong, Alice / Wong…»: {got}")
+
+_saved_models, _saved_run = montage.speech_models, montage._run
+montage.speech_models = lambda say=None: [os.path.join(montage.WHISPER_DIR, "m.bin")]
+runs = []
+
+
+def whisper_run(cmd, timeout, cwd=None, step=""):
+    runs.append(cmd[cmd.index("-af") + 1])
+    if "use_gpu=true" in runs[-1]:
+        return subprocess.CompletedProcess(cmd, 1, b"", b"ggml_vulkan: no device")
+    with open(os.path.join(cwd, "speech.json"), "w", encoding="utf-8") as f:
+        for s, e, t in ((0, 5440, "You gave Miss Wong,"), (5440, 8620, "  access to your   phone "),
+                        (9000, 9400, "[Music]"), (9400, 9900, "♪ ♪"), (10600, 13290, "I did not, sir."),
+                        (13290, 13290, "However."), (13000, 14000, "You think?"),
+                        (14000, 15000, "you think?")):
+            f.write(json.dumps({"start": s, "end": e, "text": t}) + "\n")
+        # так фильтр пишет кавычки в тексте — без экранирования (проба 04.12)
+        f.write('{"start":15000,"end":16500,"text":""和其他人的成功""}\n' * 2)
+        f.write(json.dumps({"start": 16500, "end": 18000, "text": "中文字幕:孟靖雄"}) + "\n")
+        f.write(json.dumps({"start": 18000, "end": 19000, "text": "Спасибо за просмотр!"}) + "\n")
+        for s, e, t in ((19000, 20000, "《新鮮》"), (20000, 32080, "Это очень важный, очень важный, очень"),
+                        (32080, 39990, "важный, очень важный."), (40000, 41000, "No, no, no, sir."),
+                        (41000, 42000, "Muy, muy importante.")):
+            f.write(json.dumps({"start": s, "end": e, "text": t}, ensure_ascii=False) + "\n")
+    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+
+montage._run = whisper_run
+wdir = os.path.join(tmp, "w1")
+os.makedirs(wdir, exist_ok=True)
+segs = montage.transcribe("src.mp4", "ffmpeg", {"audio": True, "duration": 15}, wdir)
+say(segs == [[0.0, 5.44, "You gave Miss Wong,"], [5.44, 8.62, "access to your phone"],
+             [10.6, 13.29, "I did not, sir. However."], [13.29, 14.0, "You think?"],
+             [15.0, 16.5, "和其他人的成功"], [40.0, 41.0, "No, no, no, sir."],
+             [41.0, 42.0, "Muy, muy importante."]],
+    f"фразы распознавания: без «[Music]», «♪» и зацикленных повторов, хвост на стыке — к прошлой, "
+    f"без наложений: {segs}")
+say(len(runs) == 2 and "use_gpu=false" in runs[1] and "model=../tools/whisper/m.bin" in runs[1]
+    and ":\\" not in runs[1] and "C:" not in runs[1],
+    f"видеокарта не завелась — то же на процессоре; пути к моделям без «C:»: {runs[-1]}")
+runs.clear()
+say(montage.transcribe("src.mp4", "ffmpeg", {"audio": False, "duration": 15}, wdir) == [] and not runs,
+    "у ролика нет звука — распознавание не запускается")
+montage._run = lambda cmd, timeout, cwd=None, step="": subprocess.CompletedProcess(cmd, 0, b"", b"")
+say(montage.transcribe("src.mp4", "ffmpeg", {"audio": True, "duration": 15}, wdir) == [],
+    "речи нет (whisper не записал ни фразы) — пусто, без ошибки")
+montage._run = lambda cmd, timeout, cwd=None, step="": subprocess.CompletedProcess(cmd, 1, b"", b"boom")
+try:
+    montage.transcribe("src.mp4", "ffmpeg", {"audio": True, "duration": 15}, wdir)
+    say(False, "сломанное распознавание прошло молча")
+except montage.MontageError as e:
+    say("речь не распознал" in str(e) and "boom" in str(e), f"сломалось — честная ошибка: {e}")
+montage.speech_models, montage._run = _saved_models, _saved_run
+say(montage.speech_text([[0, 1, "uno"], [1, 2, "dos"]]) == "uno dos"
+    and montage.speech_text([[0, 1, "палка " * 2000]]).endswith(" …"),
+    "речь в разбор — одной строкой, длинная обрезана по слову")
+
+import hashlib  # noqa: E402
+_saved_dl, _saved_list = linkfetch._download_file, montage.SPEECH_MODELS
+downloads, said_dl = [], []
+
+
+def fake_dl(url, dest, timeout=600):
+    downloads.append(url)
+    with open(dest, "wb") as f:
+        f.write(b"abc")
+    return hashlib.sha256(b"abc" if "good" in url else b"xyz").hexdigest()
+
+
+linkfetch._download_file = fake_dl
+montage.SPEECH_MODELS = (("a.bin", "http://good/a", 3, hashlib.sha256(b"abc").hexdigest()),)
+got = montage.speech_models(say=said_dl.append)
+again = montage.speech_models(say=said_dl.append)
+say(got == again == [os.path.join(montage.WHISPER_DIR, "a.bin")] and downloads == ["http://good/a"]
+    and os.path.getsize(got[0]) == 3, f"модель качается один раз, дальше берётся с диска: {downloads}")
+montage.SPEECH_MODELS = (("b.bin", "http://bad/b", 3, hashlib.sha256(b"abc").hexdigest()),)
+try:
+    montage.speech_models()
+    say(False, "битая модель прошла")
+except montage.MontageError as e:
+    left = sorted(os.listdir(montage.WHISPER_DIR))
+    say("битой" in str(e) and left == ["a.bin"], f"битая модель — ошибка, на диске ничего не осталось: {left}")
+linkfetch._download_file, montage.SPEECH_MODELS = _saved_dl, _saved_list
+
+import vision as _vs  # noqa: E402
+_saved_text = _vs.ask_text
+tr_asked = []
+tr_answers = [{"lines": ["¿Le diste a la señorita Huang,"]},
+              {"lines": ["Le diste a la señorita Huang,", "acceso a tu teléfono", "¿Primera pista, Sherlock?"]}]
+_vs.ask_text = lambda prompt, *a, **k: (tr_asked.append(prompt), json.dumps(tr_answers.pop(0)))[1]
+three = [[0.0, 5.44, "You gave Miss Wong,"], [5.44, 8.62, "access to your phone"],
+         [17.9, 19.4, "What was the first clue, Sherlock?"]]
+got = montage.translate_subs(three, tpl, "Надписи: HUANG: I DID NOT BELIEVE ALICE HUANG WAS A CHINESE SPY")
+say(got == [[0.0, 5.44, "Le diste a la señorita Huang,"], [5.44, 8.62, "acceso a tu teléfono"],
+            [17.9, 19.4, "¿Primera pista, Sherlock?"]],
+    f"перевод — фраза к фразе, время то же: {got}")
+say("español latinoamericano" in tr_asked[0] and "ALICE HUANG" in tr_asked[0]
+    and "как в надписях на экране" in tr_asked[0] and "1 строк, а фраз 3" in tr_asked[1],
+    "модели даны язык канала и надписи с экрана (имена); не то число строк — переспросили")
+tr_answers[:] = [{"lines": ["uno"]}, {"lines": ["uno", "dos"]}]
+try:
+    montage.translate_subs(three, tpl)
+    say(False, "перевод не по числу фраз принят")
+except montage.MontageError as e:
+    say("не перевёл" in str(e), f"дважды не то число строк — честная ошибка: {e}")
+_vs.ask_text = _saved_text
+
 print("3. Чистка текстов")
 say(montage._clean_title("«Putin» llega a Pekín 🇨🇳. #news", font) == "PUTIN LLEGA A PEKÍN",
     "заголовок: без кавычек, эмодзи, хэштегов и точки, капсом")
@@ -457,6 +582,14 @@ out = montage.write_texts(tpl, "", "", b"PNG", "")
 say(len([a for a in asked if a[0] == "write"]) == 2 and "En el video" in out["caption"],
     "второй раз — берёт как есть: монтаж из-за слова не встаёт")
 say(montage._avoided("desaparece", ["aparece"]) == [], "«aparece» не ловится внутри «desaparece»")
+
+# 04.12: что говорят в ролике — и в разбор кадров, и в факты для текста.
+asked.clear()
+answers.update(look=LOOK_OK, write=[dict(GOOD)])
+out = montage.write_texts(tpl, "", "", b"PNG", "", speech="What was the first clue, Sherlock?")
+say("Что говорят в ролике" in asked[0][1] and "Sherlock" in asked[0][1]
+    and "Что говорят в ролике" in out["facts"] and "Sherlock" in asked[1][1],
+    "распознанная речь — в разборе кадров и в фактах для заголовка и описания")
 
 asked.clear()
 answers.update(write=[dict(GOOD)])
@@ -778,9 +911,9 @@ texts = {}
 
 
 def fake_texts(tpl_, source, author="", board=(), user_title="", rejected=None, redo="all",
-               facts=None, keep="", people=""):
+               facts=None, keep="", people="", speech=""):
     texts.update(source=source, user_title=user_title, rejected=rejected, board=board, redo=redo,
-                 facts=facts, keep=keep, people=people)
+                 facts=facts, keep=keep, people=people, speech=speech)
     if texts.pop("fail", None):
         raise montage.MontageError("модель не написала заголовок и описание (тест)")
     return {"title": user_title or texts.get("next_title") or "KIM JONG-UN RECIBE | A PUTIN",
@@ -800,8 +933,18 @@ montage.marks_hint = lambda frames: (hints.append(("marks", frames)), json.loads
 montage.who_hint = lambda frames: (hints.append(("who", frames)), "Путин (по лицу)")[1]
 
 
-def fake_render(src, title, tpl_, out, tools, meta=None, cap_mb=None, hint=None, marks=None):
+SPEECH = [[0.0, 2.0, "You gave Miss Wong,"], [2.0, 4.0, "access to your phone"]]
+SUBS = [[0.0, 2.0, "Le diste a la señorita Huang,"], [2.0, 4.0, "acceso a tu teléfono"]]
+heard, rendered_subs = [], []
+montage.transcribe = lambda path, ff, meta, work, say=None: (
+    heard.append(("speech", work)), json.loads(json.dumps(SPEECH)))[1]
+montage.translate_subs = lambda segs, tpl_, facts="": (
+    heard.append(("subs", segs, facts)), json.loads(json.dumps(SUBS)))[1]
+
+
+def fake_render(src, title, tpl_, out, tools, meta=None, cap_mb=None, hint=None, marks=None, subs=None):
     renders.append((title, cap_mb))
+    rendered_subs.append(subs)
     looks.append(hint() if hint else None)    # ровных полей «нет» — спросили модель
     looks.append(marks() if marks else None)  # где чужой текст и лица — спросили модель
     with open(out, "wb") as f:
@@ -846,8 +989,12 @@ say([[(b["text"], b["callback_data"]) for b in row_] for row_ in keys]
 say(jobs.montage_get(1)["facts"] == "РАЗБОР-1" and jobs.montage_get(1)["theme"] == "встреча Кима и Путина",
     "разбор ролика сохранён в заказе — для нового описания без скачивания")
 say(looks[-2:] == [(0.0, 0.1, 1.0, 0.9), MARKS]
-    and json.loads(jobs.montage_get(1)["frame"]) == {"marks": MARKS, "frame": [0.0, 0.1, 1.0, 0.9]},
+    and json.loads(jobs.montage_get(1)["frame"]) == {"marks": MARKS, "frame": [0.0, 0.1, 1.0, 0.9],
+                                                     "speech": SPEECH, "subs": SUBS},
     f"где съёмка, чужой текст и лица — в рендер и в заказ (для переделки): {looks[-2:]}")
+say(texts["speech"] == "You gave Miss Wong, access to your phone" and rendered_subs[-1] == SUBS
+    and heard[-1] == ("subs", SPEECH, "РАЗБОР-1"),
+    f"речь — в разбор ролика, перевод (с разбором — ради имён) — субтитрами в рендер: {heard}")
 
 print("7б. Видео файлом из Telegram — главный путь, пока ссылки не готовы")
 uploads.clear()
@@ -887,6 +1034,26 @@ say(uploads and uploads[-1][:2] == (GROUP, STOCK), "готовое — в «За
 telegram_bot.max_download_mb = lambda: 20
 montage.process(2)
 say(renders[-1][1] == montage.CLOUD_UPLOAD_MB, "через облако Telegram — рендер под 48 МБ")
+
+# 04.12: распознавание не вышло (нет сети для модели) — ролик всё равно смонтирован.
+_good_speech = montage.transcribe
+
+
+def _no_speech(*a, **k):
+    raise montage.MontageError("модель распознавания речи не скачал: нет сети")
+
+
+montage.transcribe = _no_speech
+telegram_bot.max_download_mb = lambda: 2000
+sent.clear()
+jobs.montage_set(file_task, status="queued", stock_msg=0, frame="", facts="")
+montage.process(file_task)
+done_msg = next((s for s in sent if s.startswith(f"✅ #{file_task}")), "")
+say(jobs.montage_get(file_task)["status"] == "done" and rendered_subs[-1] == []
+    and "⚠️ Субтитры не сделал: модель распознавания речи не скачал: нет сети." in done_msg
+    and "speech" not in json.loads(jobs.montage_get(file_task)["frame"] or "{}"),
+    f"распознавание сломалось — ролик без субтитров, в «готово» сказано, в следующий раз попробует снова:\n{done_msg}")
+montage.transcribe = _good_speech
 
 print("7в. «Не заходит»: другой текст или другой заголовок кнопкой")
 
@@ -1013,8 +1180,11 @@ say(mem["rejected"][-1]["title"] == "🧐 Kim y putin" and not mem["rejected"][-
     f"в отвергнутое — заголовок: {mem['rejected'][-1]}")
 api.clear()
 hints_before = len(hints)
+heard_before = len(heard)
 montage.process(tid)
 row = jobs.montage_get(tid)
+say(len(heard) == heard_before and rendered_subs[-1] == SUBS,
+    "новый заголовок — те же субтитры: речь заново не распознаём и не переводим")
 say(texts["redo"] == "title" and texts["user_title"] == "" and texts["board"] == []
     and texts["facts"] == "РАЗБОР-1" and texts["keep"] == "Descripción segunda.\n🙃 ¿Y si fuera al revés?",
     f"новый заголовок пишется по прошлому разбору, к прежнему описанию: {texts['keep']!r}")
@@ -1400,6 +1570,27 @@ if ff:
     say(plain["crop"] is None and info["crop"] and 380 <= info["crop"][1] <= 405
         and 437 <= info["crop"][3] <= 452,
         f"размытый фон вокруг — срезан по подсказке модели: crop {info['crop']} (съёмка 405 в 437)")
+    # 04.12: субтитры — на кадре, в своё время и на своём месте.
+    def gray(path, at):
+        raw = subprocess.run([ff, "-v", "error", "-ss", str(at), "-i", path, "-frames:v", "1",
+                              "-vf", "format=gray", "-f", "rawvideo", "-"], capture_output=True).stdout
+        return [raw[y * 1080:(y + 1) * 1080] for y in range(1920)]
+
+    def bright(rows, y1, y2):
+        return max((max(r) for r in rows[y1:y2] if r), default=0)
+
+    said = [[0.2, 0.9, "Le diste a la señorita Huang acceso a tu teléfono, ¿verdad que sí?"],
+            [1.2, 1.8, "¿Primera pista, Sherlock?"]]
+    info = montage.render(src, "EL GESTO | QUE MANDA", tpl, out, (ff, fp), subs=said)
+    vw, vh, vx, vy = info["video"]
+    under = (vy + vh + 10, min(vy + vh + 150, 1440))     # до глобуса
+    say(info["subs"] >= 2 and info["subs_at"] == "под видео"
+        and bright(gray(out, 0.5), *under) > 200 and bright(gray(out, 1.0), *under) < 60
+        and bright(gray(out, 1.5), *under) > 200,
+        f"широкий ролик — субтитры под ним, на чёрном поле, только пока звучит фраза: {info['subs']} кусков")
+    info = montage.render(tall, "EL GESTO | QUE MANDA", tpl, out, (ff, fp), subs=said)
+    say(info["subs_at"] == "на видео" and info["subs"] >= 2,
+        f"высокий ролик — места под ним нет: субтитры на нижней части ролика")
     if fp:
         kinds = subprocess.run([fp, "-v", "error", "-show_entries", "stream=codec_type", "-of",
                                 "csv=p=0", out], capture_output=True, text=True).stdout.split()
