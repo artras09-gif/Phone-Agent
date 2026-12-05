@@ -54,6 +54,7 @@ TESTS = [
     ("scratchpad/frames_cleanup.py", "снимки не копятся: кадр уходит после разбора"),
     ("scratchpad/stale_unpack.py", "чистка распаковок не трогает живую программу"),
     ("scratchpad/winsys_test.py", "без PowerShell и cmd: процессы и ярлык через WinAPI, сторож от кода «как у вирусов»"),
+    ("scratchpad/autostart.py", "запуск вместе с Windows: ярлык в автозагрузке, переезд exe, удаление"),
     ("scratchpad/frame_no_ffmpeg.py", "кадр без ffmpeg: ужатие и JPEG средствами Windows"),
     ("scratchpad/quiet_children.py", "дочерние программы без окон и без наших DLL"),
     ("scratchpad/escape_loop.py", "выход из тупика: выбор кнопки и запреты"),

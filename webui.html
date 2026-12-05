@@ -593,6 +593,17 @@ pre.report{
       </div>
 
       <div class="card">
+        <div class="row between">
+          <h2 style="margin:0">Запуск вместе с Windows</h2>
+          <div class="switch" id="s-autostart"></div>
+        </div>
+        <p class="hint" style="margin:8px 0 0">Компьютер включился — программа
+          запустилась сама, а с ней расписание, очередь и бот, даже если тебя нет
+          рядом. Windows запускает программы после входа в учётную запись: если
+          при входе спрашивается пароль, программа ждёт, пока его введут.</p>
+      </div>
+
+      <div class="card">
         <h2>Блокировка экрана</h2>
         <p class="hint">Если на телефоне стоит PIN — впиши его, программа будет
           разблокировать телефон сама. Хранится только на этом компьютере, в
@@ -926,6 +937,14 @@ function render(s){
 }
 
 function renderSetup(s){
+  // Ярлык в «Автозагрузке» Windows — дело компьютера, а не телефона.
+  const auto = s.autostart || {on:false, can:false};
+  const asw = $("s-autostart");
+  asw.className = "switch" + (auto.on ? " on" : "");
+  asw.style.opacity = auto.can ? "" : ".45";
+  asw.title = auto.can ? "" : "только у собранного PhoneAgent.exe";
+  asw.onclick = () => send("autostart", {on: !auto.on});
+
   const api = s.chosen.vision_provider === "api";
   const typing = el => document.activeElement === el;
 

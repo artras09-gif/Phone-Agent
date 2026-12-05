@@ -12,7 +12,7 @@
 
   * рабочую папку %LOCALAPPDATA%\\PhoneAgent — база, очередь, настройки с
     ключом, кадры, журналы, встроенный adb, профиль окна;
-  * запись в «Приложениях» и ярлык в «Пуске»;
+  * запись в «Приложениях», ярлыки в «Пуске» и в «Автозагрузке»;
   * забытые распаковки во временной папке;
   * `%USERPROFILE%\\.android` и `%TEMP%\\adb.log` — ТОЛЬКО если их создала
     сама программа (см. `bundled.remember_first_run`);
@@ -87,16 +87,60 @@ def _read_mark(base):
         return {}
 
 
-def _make_shortcut(target):
-    """Ярлык в «Пуске» — функциями самой Windows (`winsys`)."""
+def startup_path():
+    """Ярлык в «Автозагрузке»: всё оттуда Windows запускает после входа."""
+    return os.path.join(os.environ.get("APPDATA") or "", "Microsoft", "Windows",
+                        "Start Menu", "Programs", "Startup", f"{NAME}.lnk")
+
+
+def _save_mark(base, mark):
+    try:
+        with open(os.path.join(base, "install.json"), "w", encoding="utf-8") as f:
+            json.dump(mark, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
+def _make_shortcut(target, lnk=None):
+    """Ярлык в «Пуске» (или где скажут) — функциями самой Windows (`winsys`)."""
     # Раньше просили PowerShell, и за скрытый PowerShell 29.10 Касперский
     # счёл exe трояном.
     import winsys
 
-    lnk = shortcut_path()
+    lnk = lnk or shortcut_path()
     if not os.path.isdir(os.path.dirname(lnk)):
         return False
     return winsys.make_shortcut(lnk, target, os.path.dirname(target), target, NAME)
+
+
+# Запуск вместе с Windows. Просьба 2026-12-05: второй ПК выключается, и без
+# человека программа после включения не поднималась. Обычный ярлык в
+# «Автозагрузке» — его видно в Диспетчере задач, там же его можно выключить.
+# Есть ярлык — автозапуск включён; отдельной настройки нет, чтобы они не
+# разошлись. После запуска пульт сам поднимает службы телефонов, а с ними
+# расписание, очередь и бота.
+
+def autostart_on():
+    return os.path.exists(startup_path())
+
+
+def set_autostart(base, on):
+    """Включить или выключить запуск вместе с Windows. Вернёт (ok, текст)."""
+    if not getattr(sys, "frozen", False):
+        # Из исходников ярлык вёл бы на python.exe без скрипта.
+        return False, "автозапуск — только у собранного PhoneAgent.exe"
+    lnk = startup_path()
+    if not on:
+        if _remove(lnk, attempts=3):
+            return True, "автозапуск выключен"
+        return False, "не вышло убрать ярлык из автозагрузки Windows"
+    exe = exe_path()
+    if not _make_shortcut(exe, lnk):
+        return False, "не вышло положить ярлык в автозагрузку Windows"
+    mark = _read_mark(base)
+    mark["autostart_target"] = exe
+    _save_mark(base, mark)
+    return True, "автозапуск включён: программа запустится сама после входа в Windows"
 
 
 def register(base):
@@ -144,15 +188,19 @@ def register(base):
     # Ярлык пересоздаём, только если его нет или он ведёт на старое место:
     # переписывать его на каждом запуске незачем.
     mark = _read_mark(base)
+    changed = False
     if mark.get("shortcut_target") != exe or not os.path.exists(shortcut_path()):
         if _make_shortcut(exe):
             mark["shortcut_target"] = exe
-            try:
-                with open(os.path.join(base, "install.json"), "w",
-                          encoding="utf-8") as f:
-                    json.dump(mark, f, ensure_ascii=False, indent=1)
-            except OSError:
-                pass
+            changed = True
+    # Автозапуск включён, а exe переложили (или заменили новым в другой папке)
+    # — ярлык вёл бы в пустоту. Выключенный не включаем.
+    if autostart_on() and mark.get("autostart_target") != exe:
+        if _make_shortcut(exe, startup_path()):
+            mark["autostart_target"] = exe
+            changed = True
+    if changed:
+        _save_mark(base, mark)
     return True
 
 
@@ -349,9 +397,9 @@ def uninstall(base, ask=True):
     _drop_chrome_temp(window_pids)
 
     left = []
-    lnk = shortcut_path()
-    if os.path.exists(lnk) and not _remove(lnk):
-        left.append(lnk)
+    for lnk in (shortcut_path(), startup_path()):
+        if os.path.exists(lnk) and not _remove(lnk):
+            left.append(lnk)
     try:
         import winreg
 

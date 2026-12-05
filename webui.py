@@ -941,6 +941,7 @@ def state(since=0):
         # Куда можно постить — это не «какие ленты листаем»: в Threads агент
         # публикует, но ленту в нём не смотрит.
         "targets": list(scheduler.postspec.TITLES),
+        "autostart": _autostart_state(),
     }
 
 
@@ -1465,6 +1466,26 @@ def _cmd_telegram(body):
     return {"ok": ok, "message" if ok else "error": info}
 
 
+# ------------------------------------------- запуск вместе с Windows
+#
+# Ярлык в «Автозагрузке» (`install.set_autostart`). Команда пульта
+# (`HUB_COMMANDS`): автозагрузка — дело компьютера, а не телефона, и
+# включить её надо и тогда, когда ни один телефон не подключён.
+
+def _autostart_state():
+    import install
+
+    return {"on": install.autostart_on(), "can": bool(getattr(sys, "frozen", False))}
+
+
+@command("autostart")
+def _cmd_autostart(body):
+    import install
+
+    ok, text = install.set_autostart(config.BASE, bool(body.get("on")))
+    return {"ok": ok, "message" if ok else "error": text}
+
+
 # ------------------------------------------- вход в Instagram для монтажа
 #
 # Просьба 2026-11-25: «я сделаю запасной акк, но его должно быть легко
@@ -1807,7 +1828,7 @@ HUB = {"selected": "", "devices": [], "names": {}, "brief": {}, "vision": None,
 HUB_EVERY = 2.0
 # Команды самого пульта. Остальные — про телефон, их делает его служба.
 HUB_COMMANDS = {"device", "device-rename", "fleet-start", "fleet-stop", "fleet-stop-all", "settings",
-                "ig-login", "ig-cookies", "ig-logout"}
+                "ig-login", "ig-cookies", "ig-logout", "autostart"}
 
 
 def _hub_live():
@@ -1929,6 +1950,7 @@ def _hub_state(since):
                         "link": d["link"]} for d in HUB["devices"]]
     data["hub"] = True
     data["iglogin"] = _ig_state()
+    data["autostart"] = _autostart_state()
     return data
 
 
