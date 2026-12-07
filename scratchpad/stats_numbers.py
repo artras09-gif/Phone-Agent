@@ -118,7 +118,7 @@ week = folder_with({"instagram": ("773", "19.10–25.10")})
 say(accstats.numbers_text(week) == "Instagram — 773", "неделя: у YouTube числа нет — строки нет")
 usual = folder_with({"instagram": ("950", ""), "tiktok": ("1 889", "21.10–27.10"), "youtube": ("733", "28 дней")})
 text = accstats.numbers_text(usual)
-say(text == "Instagram — 950\nTikTok — 1 889 (за 21.10–27.10)\nYouTube — 733 (за 28 дней)",
+say(text == "Instagram — 950\nTikTok — 1.889 (за 21.10–27.10)\nYouTube — 733 (за 28 дней)",
     f"«как обычно»: периоды у всех разные — у каждой сети свой\n{text}")
 say(accstats.numbers_text(day, ["tiktok"]) == "TikTok — 286", "TikTok отдельным снимком — без скобок")
 # 2026-10-30: «бот почему-то TikTok не присылает стату» — сеть не снялась, а
@@ -126,9 +126,9 @@ say(accstats.numbers_text(day, ["tiktok"]) == "TikTok — 286", "TikTok отде
 holes = folder_with({"instagram": ("4 869", "29.10"), "youtube": ("20", "29.10")})
 accstats._note(holes, "tiktok_why", "в меню профиля нет TikTok Studio")
 text = accstats.numbers_text(holes)
-say(text == "Instagram — 4 869\nYouTube — 20\nTikTok — не снял: в меню профиля нет TikTok Studio",
+say(text == "Instagram — 4.869\nYouTube — 20\nTikTok — не снял: в меню профиля нет TikTok Studio",
     f"не снялась сеть — причина строкой, а не тишина\n{text}")
-say(accstats.numbers_text(holes, ["reels"]) == "Instagram — 4 869", "чужие сети в отчёт не лезут")
+say(accstats.numbers_text(holes, ["reels"]) == "Instagram — 4.869", "чужие сети в отчёт не лезут")
 
 print("\n--- второй телефон 30.10: английская «Аналитика» TikTok, Instagram за 30 дней ---")
 ru = [N("7 дн.", (66, 280, 220, 340), True), N("28 дн.", (230, 280, 400, 340), True),
@@ -146,8 +146,8 @@ say(accstats._tt_views(studio_home, H, top=0.08) == "3 846" and accstats._tt_vie
 ig30 = folder_with({"instagram": ("79 935", "30 дней, а не вчера: в календаре не выбрались даты"),
                     "youtube": ("20", "29.10"), "tiktok": ("3 846", "7 дней — аналитика не открылась")})
 text = accstats.numbers_text(ig30)
-say(text == "Instagram — 79 935 (за 30 дней, а не вчера: в календаре не выбрались даты)\n"
-            "TikTok — 3 846 (за 7 дней — аналитика не открылась)\nYouTube — 20 (за 29.10)",
+say(text == "Instagram — 79.935 (за 30 дней, а не вчера: в календаре не выбрались даты)\n"
+            "TikTok — 3.846 (за 7 дней — аналитика не открылась)\nYouTube — 20 (за 29.10)",
     f"чужой период — подписан, а не выдан за вчера\n{text}")
 for label, want in (("30 days", "30 дней"), ("Last 30 days", "30 дней"), ("Custom", "свой период"),
                     ("Пользовательский диапазон", "свой период")):
@@ -218,15 +218,16 @@ week7 = folder_with({"instagram": ("950", "02.11–08.11"), "youtube": ("71", "7
 open(os.path.join(week7, "youtube.png"), "wb").write(b"\x89PNG")
 os.utime(os.path.join(week7, "youtube.png"), (dt.datetime(2026, 11, 12, 9, 6).timestamp(),) * 2)
 table = accstats.numbers_table(week7, "📊 Неделя")
-say("| 02-08.11 |" in table and "| 05-11.11 |" in table and "последние 7 дн. по вчера" in table,
-    "«7 дней» — датами по вчера от снимка, с пояснением под таблицей (период не общий)")
+# 2026-12-07: даты в клетке полностью, как в примере пользователя.
+say("| 02.11-08.11 |" in table and "| 05.11-11.11 |" in table,
+    "«7 дней» — датами по вчера от снимка, даты полностью: " + table)
 # 01.12: Threads «7 дней» — те же 24–30.11, что и у остальных: пояснять нечего.
 same7 = folder_with({"instagram": ("2 258", "24.11–30.11"), "facebook": ("1 960", "24.11–30.11"),
                      "threads": ("22", "7 дней")})
 open(os.path.join(same7, "threads.png"), "wb").write(b"PNG")
 os.utime(os.path.join(same7, "threads.png"), (dt.datetime(2026, 12, 1, 17, 6).timestamp(),) * 2)
 table = accstats.numbers_table(same7, "📊 Неделя")
-say("| Threads   |     22 | 24-30.11 |" in table and "по вчера" not in table and "момент снимка" not in table,
+say("| Threads   |     22 | 24.11-30.11 |" in table and "по вчера" not in table and "момент снимка" not in table,
     "Threads «7 дней» = неделя по вчера — та же клетка, без пояснения: " + table)
 # Живьём 01.12: Instagram 24–30.11, TikTok 23–29.11, YouTube «7 дней» — общего
 # периода нет, но клетка YouTube та же, что у Instagram: пояснять нечего.
@@ -235,7 +236,7 @@ mixed = folder_with({"instagram": ("93 747", "24.11–30.11"), "tiktok": ("111K"
 open(os.path.join(mixed, "youtube.png"), "wb").write(b"PNG")
 os.utime(os.path.join(mixed, "youtube.png"), (dt.datetime(2026, 12, 1, 18, 22).timestamp(),) * 2)
 table = accstats.numbers_table(mixed, "📊 Неделя")
-say("| YouTube   | 72 745 | 24-30.11 |" in table and "по вчера" not in table,
+say("| YouTube   |  72.745 | 24.11-30.11 |" in table and "по вчера" not in table,
     "YouTube «7 дней» — те же даты, что у Instagram, без пояснения: " + table)
 # За год (живьём 01.12): TikTok и YouTube — 365 дней, Instagram — его 90.
 year = folder_with({"instagram": ("2 503 473", "90 дней"), "tiktok": ("188K", "365 дней"),
@@ -243,8 +244,8 @@ year = folder_with({"instagram": ("2 503 473", "90 дней"), "tiktok": ("188K"
 accstats._note(year, "instagram_how", "года Instagram не показывает")
 open(os.path.join(year, "youtube.png"), "wb").write(b"PNG")
 table = accstats.numbers_table(year, "📊 Год")
-say("| Instagram | 2 503 473 | 90 дн. |" in table and "| TikTok    |      188K | год    |" in table
-    and "| YouTube   | 1 013 716 | год    |" in table and "Instagram: года Instagram не показывает" in table
+say("| Instagram | 2.503.473 | 90 дн. |" in table and "| TikTok    |   188.000 | год    |" in table
+    and "| YouTube   | 1.013.716 | год    |" in table and "Instagram: года Instagram не показывает" in table
     and "по вчера" not in table, "за год: «год» и «90 дн.» в клетках, пометка у Instagram: " + table)
 holes_t = accstats.numbers_table(holes, "📊 Вчера")
 say("| TikTok    |    нет | 29.10 |" in holes_t and "не снял: в меню профиля нет TikTok Studio" in holes_t,

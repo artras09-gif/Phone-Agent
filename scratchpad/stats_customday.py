@@ -284,5 +284,40 @@ got = accstats._walk_chart(dt.date(2026, 11, 20), 60, 40, 0, 1000, lambda x: cha
 check(f"первое касание мимо графика — шаг на день внутрь, а не на пиксель: {touched}",
       got is not None and got[0] == dt.date(2026, 11, 20) and touched[1] - touched[0] >= 40)
 
+print("\n--- неделя и месяц суммой подсказок (живьём 07.12) ---")
+# Точки 30.11..06.12 с шагом 100 от x=150; касание мимо точек подсказку НЕ
+# меняет (так у Facebook): чтение у края возвращает прежний день.
+pts = {dt.date(2026, 11, 30) + dt.timedelta(days=i): 150 + 100 * i for i in range(7)}
+vals = {d: str(1000 * (i + 1)) for i, d in enumerate(sorted(pts))}
+shown_tip = [None]
+
+
+def fb_read(x):
+    near = min(pts, key=lambda d: abs(pts[d] - x))
+    if abs(pts[near] - x) <= 40:
+        shown_tip[0] = near
+    return (shown_tip[0], vals[shown_tip[0]]) if shown_tip[0] else None
+
+
+shown_tip[0] = dt.date(2026, 12, 1)                     # с прошлого касания висит 01.12
+total, why = accstats._chart_sum(dt.date(2026, 11, 30), dt.date(2026, 12, 6), 250, 100, 41, 1278, fb_read)
+check(f"старая подсказка у края не «доказывает», что 30.11 нет; сумма всех 7 дней: {total} {why}",
+      total == sum(1000 * (i + 1) for i in range(7)))
+
+print("\n--- таблица: как в примере пользователя ---")
+check("«1.1M» -> 1.100.000, «2.7K» -> 2.700, «438,934» -> 438.934",
+      [accstats._fmt_views(accstats._full_views(t)) for t in ("1.1M", "2.7K", "438,934")]
+      == ["1.100.000", "2.700", "438.934"])
+f = tempfile.mkdtemp(prefix="pa_tbl_")
+for k, v in {"want": "2026-11-30..2026-12-06", "instagram_views": "438 934", "instagram_when": "30.11–06.12",
+             "tiktok_views": "2.7K", "tiktok_when": "29.11–05.12",
+             "youtube_views": "33 468", "youtube_when": "30 days"}.items():
+    accstats._note(f, k, v)
+t = accstats.numbers_table(f, "📊 Просмотры")
+check("число целиком, даты полностью, TikTok на день раньше — допустимо: " + t,
+      "| Instagram | 438.934 | 30.11-06.12 |" in t and "| TikTok    |   2.700 | 29.11-05.12 |" in t)
+check("число за другой период («30 days») — «нет» в клетке, объяснение строкой",
+      "| YouTube   |     нет | 30.11-06.12 |" in t and "не за 30.11-06.12" in t)
+
 print("ВСЁ СХОДИТСЯ" if ok else "ЕСТЬ ОШИБКИ")
 sys.exit(0 if ok else 1)

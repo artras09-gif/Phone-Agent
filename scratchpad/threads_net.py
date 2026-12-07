@@ -194,7 +194,7 @@ check(f"просмотры прочитаны из дерева экрана: {s
 check(f"графика нет — пояснение не выдаёт 7 дней за вчера: {said.get('threads')!r}",
       "7 дней" in said.get("threads", "") and "за день с графика прочитать не вышло" in said.get("threads", ""))
 check(f"в отчёте числом — всегда с периодом: {accstats.numbers_text(folder, ['threads'])!r}",
-      accstats.numbers_text(folder, ["threads"]) == "Threads — 1 234 (за 7 дней)")
+      accstats.numbers_text(folder, ["threads"]) == "Threads — 1.234 (за 7 дней)")
 check("подписчики: «1 follower» в единственном числе тоже число",
       bool(accstats.TH_FOLLOWERS.match("1 follower")) and accstats.parse_count("1 follower") == 1
       and not accstats.TH_FOLLOWERS.match("Edit profile"))

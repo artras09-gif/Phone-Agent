@@ -89,8 +89,8 @@ say(accstats._range_of("19 окт - 25 окт") == (D(2026, 10, 19), D(2026, 10,
 
 print("\n--- периоды ---")
 for now, kind, want in [(D(2026, 10, 29), "day", (D(2026, 10, 28),) * 2),
-                        (D(2026, 10, 29), "week", (D(2026, 10, 22), D(2026, 10, 28))),
-                        (D(2026, 12, 1), "week", (D(2026, 11, 24), D(2026, 11, 30))),
+                        (D(2026, 10, 29), "week", (D(2026, 10, 19), D(2026, 10, 25))),
+                        (D(2026, 12, 1), "week", (D(2026, 11, 23), D(2026, 11, 29))),
                         (D(2026, 11, 2), "week", (D(2026, 10, 26), D(2026, 11, 1))),
                         (D(2026, 11, 1), "month", (D(2026, 10, 1), D(2026, 10, 31))),
                         (D(2027, 1, 1), "month", (D(2026, 12, 1), D(2026, 12, 31)))]:
@@ -351,10 +351,11 @@ say(accstats._tt_pick_dates(D(2026, 10, 19), D(2026, 10, 25), W) and not swipes,
 print("\n--- TikTok: календарь сдвинут на день (живьём 29.10: выбрал 19–25 — показал 18–24) ---")
 RU = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
 real_pick = accstats._tt_pick_dates
-# Чт 29.10: неделя — 22–28.10 по вчера, вчерашнего TikTok ещё не посчитал —
-# от него 21–27.10; со сдвигом календаря выбираем 22–28.
-for shift_on_phone, want_picks in [(1, [(D(2026, 10, 22), D(2026, 10, 28))]),
-                                   (0, [(D(2026, 10, 22), D(2026, 10, 28)), (D(2026, 10, 21), D(2026, 10, 27))])]:
+# Чт 29.10: неделя — прошлая пн–вс, 19–25.10 (2026-12-07: «не затрагивая
+# текущую»); она вся посчитана, без сдвига на день; со сдвигом календаря
+# выбираем 20–26.
+for shift_on_phone, want_picks in [(1, [(D(2026, 10, 20), D(2026, 10, 26))]),
+                                   (0, [(D(2026, 10, 20), D(2026, 10, 26)), (D(2026, 10, 19), D(2026, 10, 25))])]:
     picks, label = [], [""]
 
     def fake_pick(a, b, w, s=shift_on_phone):
@@ -367,7 +368,7 @@ for shift_on_phone, want_picks in [(1, [(D(2026, 10, 22), D(2026, 10, 28))]),
     ui.dump = lambda *a, **k: [N("Другое", b=(628, 320, 845, 390), clickable=True),
                                N(label[0], b=(66, 622, 582, 669))]
     text = accstats._tt_span("week", W, H)
-    say(picks == want_picks and accstats._range_of(text) == (D(2026, 10, 21), D(2026, 10, 27)),
+    say(picks == want_picks and accstats._range_of(text) == (D(2026, 10, 19), D(2026, 10, 25)),
         f"{'сдвиг есть' if shift_on_phone else 'сдвига нет'}: выбрано {[(f'{a:%d}', f'{b:%d}') for a, b in picks]}, "
         f"показано «{text}»")
 accstats._tt_pick_dates = real_pick
@@ -561,7 +562,7 @@ for text, want in [("/stats неделя", "week"), ("/stats за прошлую
 for text, daily in [("/stats каждый день 10:00", True), ("/stats ежедневно", True), ("/stats неделя", False)]:
     say(bool(bot.DAILY_WORDS.search(text.lower())) == daily, f"{text!r}: {'время' if daily else 'снимок'}")
 marks = [b["callback_data"] for row in __import__("json").loads(bot._stats_markup())["inline_keyboard"] for b in row]
-say("s:week" in marks and "s:month" in marks and bot.STATS_PERIODS["week"].startswith("за неделю"),
+say("s:week" in marks and "s:month" in marks and bot.STATS_PERIODS["week"].startswith("за прошлую неделю"),
     f"кнопки «За неделю», «За прошлый месяц»: {marks}")
 snapped = []
 bot._snap_stats = lambda days=None, say=None: snapped.append(days)

@@ -1200,6 +1200,11 @@ ODD_FLOOR = 100       # меньше этого — не шум поднимат
 
 
 def _as_int(text):
+    # «2.7K» — это 2700, а не 27: по таким «27» считалось «обычное» и
+    # пугало «в 28 раз больше обычного» (2026-12-07).
+    full = _full_views(text)
+    if full is not None:
+        return full
     digits = re.sub(r"[^\d]", "", str(text or ""))
     return int(digits) if digits else None
 
@@ -1316,7 +1321,11 @@ def numbers_text(folder, nets=None):
     said, rows, failed, missed, common = _numbers(folder, nets)
     # Facebook — всегда с периодом и источником резервного расчёта; Threads —
     # всегда с периодом: дня у него нет, и «0» без «за 7 дней» читалось бы как вчера.
-    return "\n".join([f"{TITLES[net]} — {views}"
+    def full(views):                      # «2.7K» -> «2.700», как в таблице (07.12)
+        n = _full_views(views)
+        return _fmt_views(n) if n is not None else views
+
+    return "\n".join([f"{TITLES[net]} — {full(views)}"
                       + (f" (за {when})" if when and (when != common or net in ("facebook", "threads"))
                          else "")
                       + (f" · {said['facebook_source']}" if net == "facebook"
@@ -1396,9 +1405,62 @@ def _taken_at(folder, nets):
     return dt.datetime.fromtimestamp(max(stamps)) if stamps else None
 
 
+def _when_span(when, taken=None):
+    """Период строки как (первый, последний) день или None — не понять.
+    «05.12», «30.11–06.12», «N дней» (последние N по вчера от снимка)."""
+    when = str(when or "").strip().removeprefix("за ").strip()
+    today = (taken.date() if taken else dt.date.today())
+
+    def day_of(dd, mm):
+        d = dt.date(today.year, int(mm), int(dd))
+        return d.replace(year=d.year - 1) if d > today else d
+
+    try:
+        m = re.fullmatch(r"(\d{2})\.(\d{2})", when)
+        if m:
+            d = day_of(*m.groups())
+            return d, d
+        m = re.fullmatch(r"(\d{2})\.(\d{2})\s*[–-]\s*(\d{2})\.(\d{2})", when)
+        if m:
+            last = day_of(m.group(3), m.group(4))
+            first = day_of(m.group(1), m.group(2))
+            if first > last:
+                first = first.replace(year=first.year - 1)
+            return first, last
+    except ValueError:
+        return None
+    m = re.fullmatch(r"(?:последние\s+)?(\d+)\s*(дн\w*|days?|días?)\.?", when, re.I)
+    if m and int(m.group(1)) <= 31:
+        last = today - dt.timedelta(days=1)
+        return last - dt.timedelta(days=int(m.group(1)) - 1), last
+    return None
+
+
+def _date_cell(first, last):
+    """«05.12» или «30.11-06.12» — как в примере пользователя (07.12)."""
+    return f"{first:%d.%m}" if first == last else f"{first:%d.%m}-{last:%d.%m}"
+
+
+def _span_ok(net, got, want):
+    """Подходит ли период строки к запрошенному. TikTok считает с отставанием
+    на день — его день позавчера и неделя «на день раньше» принимаются, как
+    и раньше (правило: TikTok за позавчера)."""
+    if got == want:
+        return True
+    if net == "tiktok":
+        one = dt.timedelta(days=1)
+        return got in ((want[0] - one, want[1] - one), (want[0], want[1] - one))
+    return False
+
+
 def numbers_table(folder, head, nets=None):
     """Те же цифры, что `numbers_text`, — таблицей для Telegram (HTML).
-    head — первая строка (заголовок отчёта). "" — цифр нет совсем."""
+    head — первая строка (заголовок отчёта). "" — цифр нет совсем.
+
+    Стиль — по примеру пользователя (2026-12-07): все сети по порядку, число
+    целиком с точками («438.934», без «2.7K»), в клетке даты всегда датой
+    («05.12», «30.11-06.12»). Число не за тот период, что просили, в клетку
+    не попадает: там «нет», а что было на экране — строкой под таблицей."""
     import html
 
     said, rows, failed, missed, common = _numbers(folder, nets)
@@ -1406,42 +1468,46 @@ def numbers_table(folder, head, nets=None):
         return ""
     shown = [net for net, _, _ in rows] + [net for net, _ in failed + missed]
     taken = _taken_at(folder, shown)
-    # «Для каждой соцсети дата в ячейке, чтобы было понятно» (2026-11-25):
-    # «7 дней» — последние семь дней по вчера (последняя точка графика
-    # Threads — вчера: 01.12 подсказка была за 30.11), так и пишем датами.
-    # Совпали с общим периодом — пояснять нечего.
-    table, periods = [], {}
-    dated = {_short_period(when)[0] for _, _, when in rows} | {_short_period(common)[0]}
+    want = None
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\d)\.\.(\d{4}-\d\d-\d\d)", said.get("want") or "")
+    if m:
+        want = (dt.date.fromisoformat(m.group(1)), dt.date.fromisoformat(m.group(2)))
+    planned = _date_cell(*want) if want else (_short_period(common)[0] or "-")
+
+    cells, notes = {}, []
     for net, views, when in rows:
-        days = re.fullmatch(r"(?:последние\s+)?(\d+)\s*дн\w*", when.strip(), re.I)
-        if days and int(days.group(1)) > 31:
-            # Отчёт за год (2026-12-01): «год» у TikTok и YouTube, «90 дн.» —
-            # у кого дольше нет (пометка под таблицей — из «…_how»). Датами
-            # через Новый год клетка вышла бы «01.12-30.11» — непонятно.
-            n = int(days.group(1))
-            cell, rest = ("год" if n >= 365 else f"{n} дн."), ""
-        elif days and taken:
-            last = taken.date() - dt.timedelta(days=1)
-            first = last - dt.timedelta(days=int(days.group(1)) - 1)
-            cell, rest = _short_period(f"{first:%d.%m}–{last:%d.%m}")
-            if cell not in dated:
-                rest = f"последние {days.group(1)} дн. по вчера"
+        full = _full_views(views)
+        number = _fmt_views(full) if full is not None else str(views)
+        span = _when_span(when, taken)
+        if want and (span is None or not _span_ok(net, span, want)):
+            cells[net] = ["нет", planned]
+            notes.append(f"{TITLES[net]}: на экране {number} за {when or 'неизвестный период'} — "
+                         f"не за {planned}, в таблицу не беру")
+            continue
+        if span is not None:
+            cell = _date_cell(*span)
         else:
-            cell, rest = _short_period(when or common)
-        table.append([TITLES[net], views, cell or "-"])
-        if rest:
-            periods[net] = rest
-    planned = _short_period(common)[0] or "-"
-    table += [[TITLES[net], "нет", planned] for net, _ in failed + missed]
+            days = re.fullmatch(r"(?:последние\s+)?(\d+)\s*дн\w*", when.strip(), re.I)
+            if days:
+                cell = "год" if int(days.group(1)) >= 365 else f"{days.group(1)} дн."
+            else:
+                cell, rest = _short_period(when or common)
+                cell = cell or "-"
+                if rest:
+                    notes.append(f"{TITLES[net]}: {rest}")
+        cells[net] = [number, cell]
+    for net, _ in failed + missed:
+        cells[net] = ["нет", planned]
+    table = [[TITLES[net]] + cells[net] for net in NET_ORDER if net in cells]
+
     out = [f"<b>{html.escape(head)}</b>"]
     if taken:
         out.append(f"🕒 Актуально на {taken:%d.%m} {taken:%H:%M}")
     out.append("<pre>" + html.escape(_grid(["Сеть", "Просм.", "Дата"], table, right=(1,)))
                + "</pre>")
-    notes = []
     for net, views, when in rows:
-        extra = [periods[net]] if net in periods else []
-        if net == "facebook" and said.get("facebook_source"):
+        extra = []
+        if net == "facebook" and said.get("facebook_source") and cells[net][0] != "нет":
             extra.append(said["facebook_source"])
         if net == "threads" and said.get("threads_daywhy") and "дн" in when:
             extra.append(f"за день не прочитал: {said['threads_daywhy']}")
@@ -1449,7 +1515,7 @@ def numbers_table(folder, head, nets=None):
             extra.append(said[SHOT_FILES[net] + "_how"])
         if extra:
             notes.append(f"{TITLES[net]}: " + "; ".join(extra))
-        if said.get(SHOT_FILES[net] + "_odd"):
+        if said.get(SHOT_FILES[net] + "_odd") and cells[net][0] != "нет":
             notes.append(f"⚠ {TITLES[net]}: {said[SHOT_FILES[net] + '_odd']}")
     notes += [f"{TITLES[net]} — не снял: {why}" for net, why in failed]
     notes += [f"{TITLES[net]} — числа нет, снимок в альбоме: {why}" for net, why in missed]
@@ -1592,10 +1658,10 @@ def _wide_band(test, low=0.7):
 ALL_TIME = -1
 # «Каждый день стата за вчера, каждую неделю за прошедшую неделю и каждый
 # месяц за прошедший месяц» (2026-10-29): «month» — прошлый календарный месяц.
-# «week» — последние 7 дней по вчера (2026-12-01: «за неделю» во вторник, а
-# Facebook, Threads и YouTube Studio другой недели, кроме «последних 7 дней»,
-# не умеют). В понедельник это и есть прошлая неделя пн–вс — её снимает
-# плановый отчёт (`_plan_day`).
+# «week» — прошлая неделя пн–вс, в какой день ни снимай (2026-12-07:
+# «исключительно за прошедшую неделю, не затрагивая текущую»). Facebook,
+# Threads и YouTube Studio такой недели сами не выбирают — у них она
+# считается суммой дневных подсказок графика (`_chart_sum`).
 PERIOD_WORDS = {1: "вчера", 2: "2 дня", ALL_TIME: "год", "week": "неделю",
                 "month": "прошлый месяц"}
 MONTH_NAMES = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август",
@@ -1613,7 +1679,11 @@ def report_span(kind, today=None):
         return day, day
     today = today or SPAN_TODAY or dt.date.today()
     if kind == "week":
-        last = today - dt.timedelta(days=1)
+        # Прошлая неделя пн–вс, в какой бы день ни снимали (2026-12-07:
+        # «исключительно за прошедшую неделю, не затрагивая текущую»). Раньше —
+        # 7 дней по вчера: во вторник или по кнопке в среду в отчёт попадали
+        # дни текущей недели.
+        last = today - dt.timedelta(days=today.weekday() + 1)
         return last - dt.timedelta(days=6), last
     if kind == "month":
         last = today.replace(day=1) - dt.timedelta(days=1)
@@ -2728,6 +2798,26 @@ def _tt_shot_bare(folder, days):
     return path
 
 
+TT_ERROR = re.compile(r"something went wrong|что-то пошло не так|algo sali[oó] mal", re.I)
+TT_RETRY = re.compile(r"^(retry|повторить|повторить попытку|reintentar)$", re.I)
+
+
+def _tt_retry_error(h, tries=3):
+    """«Something went wrong · Retry» вместо «Аналитики» (07.12, месяц на
+    втором телефоне: период выбрался, а данные TikTok не отдал, и в альбом ушёл
+    снимок ошибки). Жмём «Retry» и ждём, до трёх раз. True — ошибки нет."""
+    for _ in range(tries):
+        nodes = ui.dump(retries=2, tolerant=True) or []
+        if not any(TT_ERROR.search(_label(n)) for n in nodes):
+            return True
+        retry = next((n for n in nodes if TT_RETRY.match(_label(n).strip()) and _sized(n)), None)
+        if retry is None:
+            return False
+        ui.tap_node(_clickable_at(nodes, retry))
+        human.pause(4, 6)
+    return not any(TT_ERROR.search(_label(n)) for n in ui.dump(retries=2, tolerant=True) or [])
+
+
 def _shot_tiktok(folder, w, h, days=None):
     """С своего профиля: ☰ → TikTok Studio → «Статистика» → снимок."""
     menu = _menu_icon(ui.dump(retries=2, tolerant=True), w, h)
@@ -2776,19 +2866,41 @@ def _shot_tiktok(folder, w, h, days=None):
         else:
             adb.tap(*_tt_studio_card_point(screen, w, h, heading))
 
+    def wait_open(title):
+        # Ждём, а не смотрим один раз: на медленном телефоне или в плохой сети
+        # «Аналитика» грузится дольше, и программа принимала её за «не открылась».
+        nodes, start = [], time.monotonic()
+        end, again = start + 16, True
+        while time.monotonic() < end:
+            human.pause(2, 2.5)
+            nodes = ui.dump(retries=2, tolerant=True)
+            if _tt_analytics_open(nodes, h) or _tt_blind_row(nodes, w, h) or _tt_bare(nodes, w, h):
+                break
+            if again and time.monotonic() - start > 6 and (title := studio_title()) is not None:
+                again = False                  # всё ещё главная — стрелка не сработала
+                open_card(nodes, title, arrow=False)      # тогда — по самой карточке
+        return nodes
+
+    def opened(nodes):
+        return _tt_analytics_open(nodes, h) or _tt_blind_row(nodes, w, h) or _tt_bare(nodes, w, h)
+
     open_card(home, title)
-    # Ждём, а не смотрим один раз: на медленном телефоне или в плохой сети
-    # «Аналитика» грузится дольше, и программа принимала её за «не открылась».
-    nodes, start = [], time.monotonic()
-    end, again = start + 16, True
-    while time.monotonic() < end:
-        human.pause(2, 2.5)
-        nodes = ui.dump(retries=2, tolerant=True)
-        if _tt_analytics_open(nodes, h) or _tt_blind_row(nodes, w, h) or _tt_bare(nodes, w, h):
+    nodes = wait_open(title)
+    # Главная Studio догрузилась пустой (07.12, второй телефон: между «Posts /
+    # LIVE» и баннером ничего, карточки статистики нет) — касание уходило в
+    # пустоту, и вместо «Аналитики» снималась главная. Обновляем экран
+    # протяжкой вниз, ждём саму карточку и пробуем снова.
+    for _ in range(2):
+        if opened(nodes) or studio_title() is None:
             break
-        if again and time.monotonic() - start > 6 and (title := studio_title()) is not None:
-            again = False                  # всё ещё главная — стрелка не сработала
-            open_card(nodes, title, arrow=False)      # тогда — по самой карточке
+        adb.swipe(w // 2, int(h * 0.3), w // 2, int(h * 0.75), 450)
+        end = time.monotonic() + 20
+        home = ui.dump(retries=2, tolerant=True)
+        while time.monotonic() < end and not any(_label(n) in TT_ANALYTICS for n in home or []):
+            human.pause(1.5, 2)
+            home = ui.dump(retries=2, tolerant=True)
+        open_card(home, studio_title())
+        nodes = wait_open(studio_title())
     # Вкладки есть, а ряда периодов нет: либо он ещё едет, либо его не будет
     # вовсе (статистику аккаунта TikTok ещё считает). Даём ему время.
     for _ in range(3):
@@ -2830,6 +2942,7 @@ def _shot_tiktok(folder, w, h, days=None):
     elif days:
         TT_CAL["why"] = ""
         picked = _tt_period(days, w, h, blind)
+    _tt_retry_error(h)
     path = _snap(folder, "tiktok")
     nodes = ui.dump(retries=2, tolerant=True) if path else []
     shown_text, views = _tt_range_text(nodes, h), _tt_views(nodes, h)
@@ -3050,7 +3163,14 @@ def _walk_chart(day, x, pitch, lo, hi, read, tries=YT_TRIES):
                 x += int(max(pitch, 2)) if x - lo < hi - x else -int(max(pitch, 2))
             continue
         if got[0] == day:
+            WALK["x"], WALK["pitch"] = x, pitch
             return got
+        if was is not None and got[0] == was[1] and abs(x - was[0]) >= max(pitch * 0.6, 3):
+            # Касание в другом месте, а подсказка та же — это старая подсказка
+            # (касание мимо точек её не меняет; 07.12 у края графика Facebook
+            # так «доказалось», что 30.11 нет). Ближе к прошлой точке.
+            x = (x + was[0]) // 2
+            continue
         # Палец у края, а день на подсказке всё ещё не с той стороны — нужного
         # дня на графике нет (07.12: у Threads данные только с 14.11).
         if x <= lo + 2 and got[0] > day:
@@ -3067,6 +3187,59 @@ def _walk_chart(day, x, pitch, lo, hi, read, tries=YT_TRIES):
     return None
 
 
+def _full_views(text):
+    """Число просмотров целиком: «1.1M» -> 1100000, «2,7 тыс.» -> 2700,
+    «438,934» / «438 934» / «438.934» -> 438934. None — не число.
+
+    «Без сокращений типа 2.5K» (2026-12-07): в таблице только полные числа.
+    Сокращение раскрывается тем, что на нём написано, — точнее экран не даёт."""
+    s = str(text or "").strip().replace("‎", "").replace(" ", " ").replace(" ", " ")
+    m = re.fullmatch(r"([\d][\d\s.,]*?)\s*(K|k|M|m|B|b|К|к|М|м|тыс\.?|млн\.?|млрд\.?)?", s)
+    if not m:
+        return None
+    digits, suffix = m.group(1).strip(), (m.group(2) or "").lower().rstrip(".")
+    mult = {"k": 1_000, "к": 1_000, "тыс": 1_000, "m": 1_000_000, "м": 1_000_000,
+            "млн": 1_000_000, "b": 1_000_000_000, "млрд": 1_000_000_000}.get(suffix, 1)
+    try:
+        if mult > 1:
+            return int(round(float(digits.replace(" ", "").replace(",", ".")) * mult))
+        return int(re.sub(r"[\s.,]", "", digits))
+    except ValueError:
+        return None
+
+
+def _fmt_views(n):
+    """438934 -> «438.934» — как в примере пользователя (07.12)."""
+    return f"{int(n):,}".replace(",", ".")
+
+
+def _chart_sum(first, last, start, pitch, lo, hi, read, x_of=None):
+    """Сумма дневных чисел графика с `first` по `last` включительно — палец
+    по подсказкам день за днём (`_walk_chart`). (сумма, "") или (None, почему).
+
+    Неделя и месяц там, где приложение даёт только «последние N дней»
+    (YouTube, Facebook, Threads): их итог захватывает текущую неделю или
+    чужой месяц, а у Facebook ещё и сокращён («1.1M»). Сумма подсказок —
+    ровно нужные дни и полными числами (2026-12-07). x_of(day) — где на
+    графике день по расчёту; нет — от правого края (вчера) с шагом pitch."""
+    total, x, day = 0, start, first
+    while day <= last:
+        if abort.requested():
+            return None, "остановлено"
+        guess = x_of(day) if x_of else x
+        got = _walk_chart(day, guess, pitch, lo, hi, read)
+        if got is None:
+            return None, f"{day:%d.%m}: " + (WALK["why"] or "подсказка не встала на этот день")
+        value = _full_views(got[1])
+        if value is None:
+            return None, f"{day:%d.%m}: в подсказке не число («{got[1]}»)"
+        total += value
+        pitch = WALK.get("pitch") or pitch
+        x = WALK["x"] + pitch                    # следующий день — правее на шаг
+        day += dt.timedelta(days=1)
+    return total, ""
+
+
 def _yt_tip(w, h):
     """Дата и число в подсказке над графиком сейчас: (дата, просмотры) или (None, "")."""
     path = os.path.join(tempfile.gettempdir(), "pa_yt_tip.png")
@@ -3078,13 +3251,13 @@ def _yt_tip(w, h):
     return (day, views) if day else (None, "")
 
 
-def _yt_pick_day(day, w, h):
-    """На «Просмотрах» YouTube Studio вызвать подсказку за `day`. (сколько дней
-    на графике, "") или (дней, почему не вышло)."""
-    gap = (dt.date.today() - day).days
+def _yt_chart_ctx(oldest, w, h):
+    """«Просмотры» YouTube Studio на графике, где есть день `oldest` (28 или
+    90 дней). (дней, (start, pitch, lo, hi, read), "") или (дней, None, почему)."""
+    gap = (dt.date.today() - oldest).days
     span = next((n for n in YT_SPANS if gap <= n), YT_SPANS[-1])
     if not _yt_chip(w, h, lambda label: re.match(rf"^\s*{span}\s*(дн|d|day|días?|dias?)\b", label, re.I)):
-        return span, f"«{span} дней» выбрать не вышло"
+        return span, None, f"«{span} дней» выбрать не вышло"
     chart = None
     for _ in range(10):
         found = _yt_chart(ui.dump(retries=2, tolerant=True), w, h)
@@ -3093,7 +3266,7 @@ def _yt_pick_day(day, w, h):
         chart = found
         time.sleep(1.5)
     else:
-        return span, "график просмотров не дорисовался"
+        return span, None, "график просмотров не дорисовался"
     x1, y1, x2, y2 = chart.bounds
     y = (y1 + y2) // 2
     # Последняя точка — в 3 px от правого края; первая — левее подписей шкалы
@@ -3104,9 +3277,31 @@ def _yt_pick_day(day, w, h):
         human.pause(0.8, 1.2)
         return _yt_tip(w, h)
 
-    if _walk_chart(day, x2 - 3, (x2 - x1 - 155) / max(span - 1, 1), x1 + 2, x2 - 3, read):
+    return span, (x2 - 3, (x2 - x1 - 155) / max(span - 1, 1), x1 + 2, x2 - 3, read), ""
+
+
+def _yt_pick_day(day, w, h):
+    """На «Просмотрах» YouTube Studio вызвать подсказку за `day`. (сколько дней
+    на графике, "") или (дней, почему не вышло)."""
+    span, ctx, why = _yt_chart_ctx(day, w, h)
+    if ctx is None:
+        return span, why
+    if _walk_chart(day, *ctx):
         return span, ""
     return span, WALK["why"] or f"подсказка на графике так и не встала на {day:%d.%m}"
+
+
+def _yt_sum(first, last, w, h):
+    """Просмотры YouTube с `first` по `last` суммой дневных подсказок: (сумма,
+    дней на графике, "") или (None, дней, почему)."""
+    span, ctx, why = _yt_chart_ctx(first, w, h)
+    if ctx is None:
+        return None, span, why
+    start, pitch, lo, hi, read = ctx
+    yesterday = dt.date.today() - dt.timedelta(days=1)
+    total, why = _chart_sum(first, last, start - int(round((yesterday - first).days * pitch)),
+                            pitch, lo, hi, read)
+    return total, span, why
 
 
 def _yt_chip(w, h, test):
@@ -3240,11 +3435,18 @@ def _shot_youtube_studio(folder, w, h, days):
             period = f"за {day:%d.%m}"
             _note(folder, "youtube_end", "chart")
     elif days == "week":
-        if _yt_chip(w, h, YT_WEEK.match):
-            note = "последние 7 дней; лучшие видео за них"
-            period = "за 7 дней"
+        # Прошлая неделя пн–вс — суммой дневных подсказок: «7D» у Studio —
+        # последние 7 дней, в будни это дни текущей недели (2026-12-07).
+        first, last = report_span("week")
+        total, span, why = _yt_sum(first, last, w, h)
+        if total is not None:
+            note = f"за {_span(first, last)}: сумма дневных чисел графика ({span} дней)"
+            period = "за " + _span(first, last)
+            _note(folder, "youtube_sum", str(total))
         else:
-            note = "«7 дней» выбрать не вышло — 28 дней"
+            note = f"за {_span(first, last)} выбрать не вышло ({why}) — {span} дней"
+            period = f"за {span} дней"
+            _note(folder, "youtube_sum", "")
     elif days == "month":
         first, _ = report_span("month")
         name = f"{MONTH_NAMES[first.month - 1]} {first.year}"
@@ -3270,6 +3472,10 @@ def _shot_youtube_studio(folder, w, h, days):
             views = ""
         elif want and not day and views:
             views = ""                                 # итог за весь график — не за день
+        if days == "week":
+            # Неделя — только сумма по дням; итог «28 дней» на снимке — не она.
+            summed = _notes_in(folder).get("youtube_sum")
+            views, day = (_fmt_views(int(summed)) if summed else ""), None
         _views_note(folder, "youtube", views, f"{day:%d.%m}" if day else period.removeprefix("за "))
     return path
 
@@ -3932,14 +4138,25 @@ def _fb_point(tree):
 FB_DAY_SPANS = (7, 28, 90)
 
 
-def _fb_pick_day(day, w, h):
-    """Подсказка графика панели за `day`: (дата, просмотры) или None. Снимок
-    с подсказкой, если её пришлось держать пальцем, — в FB_TIP["shot"]."""
-    FB_TIP["shot"] = None
-    box = _fb_chart(ui.dump(retries=2, tolerant=True), w, h)
+def _fb_span_for(oldest):
+    """Период панели Facebook (7, 28 или 90 дней), в который входит `oldest`."""
+    gap = (dt.date.today() - oldest).days
+    return next((n for n in FB_DAY_SPANS if gap <= n), FB_DAY_SPANS[-1])
+
+
+def _fb_chart_ctx(oldest, w, h):
+    """График панели (на нём уже выбран период с днём `oldest`): (x вчера,
+    шаг, левая граница, правая, read) или None — графика нет."""
+    # График большого периода дорисовывается не сразу (07.12: «90 дней» —
+    # «графика нет» при одном взгляде сразу после выбора).
+    box, end = None, time.monotonic() + 12
+    while box is None and time.monotonic() < end:
+        box = _fb_chart(ui.dump(retries=2, tolerant=True), w, h)
+        if box is None:
+            human.pause(1.5, 2)
     if box is None:
         return None
-    span = next((n for n in FB_DAY_SPANS if (dt.date.today() - day).days <= n), FB_DAY_SPANS[-1])
+    span = _fb_span_for(oldest)
     inset = max(30, (box[2] - box[0]) // 30)           # последняя точка — на шаг внутрь (`_fb_last_day`)
     first, last = box[0] + inset, box[2] - inset
     pitch = (last - first) / max(span - 1, 1)
@@ -3950,6 +4167,7 @@ def _fb_pick_day(day, w, h):
         human.pause(1, 1.4)
         point = _fb_point(ui.dump(retries=2, tolerant=True))
         if point is not None:
+            FB_TIP["shot"] = None     # прежний снимок удержания — за другой день
             return _day_of(point.group(1)), _num(point.group(2))
         got = _hold_tip(x, y, FB_PACKAGE, os.path.join(tempfile.gettempdir(), "pa_fb_tip.png"),
                         FB_ASK, "Facebook")
@@ -3958,8 +4176,36 @@ def _fb_pick_day(day, w, h):
         FB_TIP["shot"] = got[2]
         return got[0], got[1]
 
-    start = last - int(round(((dt.date.today() - dt.timedelta(days=1)) - day).days * pitch))
-    return _walk_chart(day, start, pitch, box[0] + 2, box[2] - 2, read)
+    return last, pitch, box[0] + 2, box[2] - 2, read
+
+
+def _fb_x_of(day, last, pitch):
+    """Где на графике день по расчёту: последняя точка — вчера."""
+    return last - int(round(((dt.date.today() - dt.timedelta(days=1)) - day).days * pitch))
+
+
+def _fb_pick_day(day, w, h):
+    """Подсказка графика панели за `day`: (дата, просмотры) или None. Снимок
+    с подсказкой, если её пришлось держать пальцем, — в FB_TIP["shot"]."""
+    FB_TIP["shot"] = None
+    ctx = _fb_chart_ctx(day, w, h)
+    if ctx is None:
+        return None
+    last, pitch, lo, hi, read = ctx
+    return _walk_chart(day, _fb_x_of(day, last, pitch), pitch, lo, hi, read)
+
+
+def _fb_sum(first, last_day, w, h):
+    """Просмотры Facebook с `first` по `last_day` суммой дневных подсказок
+    графика: (сумма, "") или (None, почему)."""
+    FB_TIP["shot"] = None
+    ctx = _fb_chart_ctx(first, w, h)
+    if ctx is None:
+        return None, "графика просмотров на панели нет"
+    last, pitch, lo, hi, read = ctx
+    total, why = _chart_sum(first, last_day, _fb_x_of(first, last, pitch), pitch, lo, hi, read)
+    FB_TIP["shot"] = None             # в альбом — сам график, а не подсказка одного дня
+    return total, why
 
 
 def _fb_last_day(w, h):
@@ -4046,9 +4292,11 @@ def _fb_dashboard(folder, w, h, days):
     # него «7 дней» показывали график из одной точки за 5 ноября. Её
     # программа и выдавала «за вчера» с пометкой «данные ещё не показаны».
     day = custom_day(days)
-    want = {2: 7, "week": 7, "month": 28, ALL_TIME: 90}.get(days) or (
-        next((n for n in FB_DAY_SPANS if (dt.date.today() - day).days <= n), FB_DAY_SPANS[-1])
-        if day else None)
+    # Неделя и месяц — период панели, в который входят ВСЕ их дни (2026-12-07):
+    # число потом — суммой дневных подсказок ровно за эти дни (`_fb_sum`).
+    asked = report_span(days) if days in ("week", "month") else None
+    want = {2: 7, ALL_TIME: 90}.get(days) or (
+        _fb_span_for(asked[0]) if asked else _fb_span_for(day) if day else None)
     picked, stale = "", ""
     if rng is not None and want:
         ui.tap_node(rng)
@@ -4074,6 +4322,7 @@ def _fb_dashboard(folder, w, h, days):
             device.back()                                  # список закрыть, ничего не выбрав
             human.pause(1, 1.5)
     tip = _fb_pick_day(day, w, h) if day else None
+    summed, sum_why = _fb_sum(*asked, w, h) if asked else (None, "")
     if day:
         shown, nodes = "", ui.dump(retries=2, tolerant=True)
     else:
@@ -4087,7 +4336,15 @@ def _fb_dashboard(folder, w, h, days):
     path = path or _snap(folder, "facebook")
     total = next((n for n in nodes or [] if _sized(n) and _label(n) == "Views"
                   and n.selected), None)
-    value = _value_below(nodes, total, dy=60) if total is not None else None
+    # Facebook 589 (07.12): выбранная «Views» — вся карточка, и число («1.1M»)
+    # лежит ВНУТРИ неё, а не под подписью; без этого брался запасной расчёт.
+    value = None
+    if total is not None:
+        x1, y1, x2, y2 = total.bounds
+        value = next((n for n in nodes if n is not total and NUMBER.match((n.text or "").strip())
+                      and not (n.text or "").strip().endswith("%")
+                      and x1 <= n.bounds[0] and n.bounds[2] <= x2 and y1 <= n.bounds[1] and n.bounds[3] <= y2),
+                     None) or _value_below(nodes, total, dy=60)
     span = FB_SPAN.search(picked)
     views, when = "", ""
     if days == 1:
@@ -4104,7 +4361,13 @@ def _fb_dashboard(folder, w, h, days):
             _note(folder, "facebook_end", day.isoformat())
             _note(folder, "facebook_source", "данные за вчера ещё не показаны"
                   if day < yesterday else "")
-    elif days in ("week", "month", ALL_TIME) and value is not None and span:
+    elif asked and summed is not None:
+        # Ровно прошлая неделя / прошлый месяц, полным числом (2026-12-07).
+        views, when = _fmt_views(summed), _span(*asked)
+        _note(folder, "facebook_how", "сумма дневных чисел графика")
+    elif asked:
+        stale = (stale + "; " if stale else "") + f"за {_span(*asked)} выбрать не вышло — {sum_why}"
+    elif days == ALL_TIME and value is not None and span:
         first, last = _day_of(span.group(1)), _day_of(span.group(2))
         # Число самого Facebook за его период, с его датами (2026-12-01: вместо
         # прикидки по рилсам — «81 за неделю»). Неделя — его «7 дней» по вчера,
@@ -4374,26 +4637,59 @@ def _th_day(folder, nodes, w, h, today=None):
     return got[0], got[1], path
 
 
-def _th_pick_day(folder, nodes, day, shown, w, h):
-    """Свой день (2026-12-07) на графике «Views» за `shown` дней: держим палец
-    по расчёту и поправляем по дате подсказки (`_walk_chart`). (дата,
-    просмотры, снимок) или None."""
+def _th_chart_ctx(folder, nodes, shown, w, h):
+    """График «Views» Threads за `shown` дней: (x вчера, шаг, левая граница,
+    правая, read) или None. read держит палец и читает подсказку моделью."""
     spot = _th_chart(nodes, w, h)
     if spot is None or not shown:
         return None
     left = min(n.bounds[0] for n in nodes if _sized(n) and TH_AXIS_DATE.match(n.text or "")
                and h * 0.3 < n.bounds[1] < h * 0.95) + int(w * 0.012)
     pitch = max(1.0, (spot[0] - left) / max(shown - 1, 1))
-    start = spot[0] - int(round(((dt.date.today() - dt.timedelta(days=1)) - day).days * pitch))
+
+    def read(x):
+        return _hold_tip(x, spot[1], "com.instagram.barcelona", os.path.join(folder, TH_TIP_FILE),
+                         TH_ASK, "Threads")
+
     # Левая граница — первая точка графика, а не край экрана: левее неё
     # подсказка не всплывает (07.12: палец у x=81 при графике от 178).
-    got = _walk_chart(day, start, pitch, left, w - int(w * 0.03), lambda x: _hold_tip(
-        x, spot[1], "com.instagram.barcelona", os.path.join(folder, TH_TIP_FILE), TH_ASK, "Threads"))
+    return spot[0], pitch, left, w - int(w * 0.03), read
+
+
+def _th_x_of(day, last, pitch):
+    return last - int(round(((dt.date.today() - dt.timedelta(days=1)) - day).days * pitch))
+
+
+def _th_pick_day(folder, nodes, day, shown, w, h):
+    """Свой день (2026-12-07) на графике «Views» за `shown` дней: держим палец
+    по расчёту и поправляем по дате подсказки (`_walk_chart`). (дата,
+    просмотры, снимок) или None."""
+    ctx = _th_chart_ctx(folder, nodes, shown, w, h)
+    if ctx is None:
+        return None
+    last, pitch, lo, hi, read = ctx
+    got = _walk_chart(day, _th_x_of(day, last, pitch), pitch, lo, hi, read)
     if got is None:
         return None
     path = os.path.join(folder, "threads.png")
     os.replace(got[2], path)
     return got[0], got[1], path
+
+
+def _th_sum(folder, nodes, first, last_day, shown, w, h):
+    """Просмотры Threads с `first` по `last_day` суммой дневных подсказок:
+    (сумма, "") или (None, почему). Снимок удержания после — убран: на нём
+    подсказка одного дня, а не итог."""
+    ctx = _th_chart_ctx(folder, nodes, shown, w, h)
+    if ctx is None:
+        return None, "графика «Views» нет"
+    last, pitch, lo, hi, read = ctx
+    total, why = _chart_sum(first, last_day, _th_x_of(first, last, pitch), pitch, lo, hi, read)
+    try:
+        os.remove(os.path.join(folder, TH_TIP_FILE))
+    except OSError:
+        pass
+    return total, why
 
 
 def _th_periods(nodes):
@@ -4457,10 +4753,27 @@ def _shot_threads(folder, w, h, days=None):
         device.back()
         return None
     day = custom_day(days)
-    want = TH_DAYS.get(days) or (next((n for n in (7, 14, 30, 90) if (dt.date.today() - day).days < n), 90)
-                                 if day else None)
+    # Неделя и месяц — период, в который входят все их дни; число — суммой
+    # дневных подсказок ровно за эти дни (2026-12-07).
+    asked = report_span(days) if days in ("week", "month") else None
+    oldest = asked[0] if asked else day
+    want = (next((n for n in (7, 14, 30, 90) if (dt.date.today() - oldest).days <= n), 90)
+            if oldest else TH_DAYS.get(days))
     shown = _th_pick(want) if want else _th_shown(nodes)
     nodes, label = _fb_wait(lambda n: _label(n) in TH_VIEWS, 8)
+    if asked:
+        total, why = _th_sum(folder, nodes, *asked, shown, w, h)
+        path = _snap(folder, "threads")
+        if total is not None:
+            _views_note(folder, "threads", _fmt_views(total), _span(*asked))
+            _note(folder, "threads", f"за {_span(*asked)} — сумма дневных чисел графика")
+        else:
+            _views_note(folder, "threads", "", "")
+            _note(folder, "threads_miss", f"за {_span(*asked)} выбрать не вышло — {why}")
+            _note(folder, "threads", f"за {_span(*asked)} выбрать не вышло — {why}")
+        device.back()                               # к профилю
+        human.pause(0.8, 1.2)
+        return path
     if day:
         got = _th_pick_day(folder, nodes, day, shown, w, h)
         if got is not None:
@@ -4773,6 +5086,11 @@ def _collect_all(nets=None, log=None, days=None, folder=None, fresh=True, full=T
             log.append(_phone_trouble(why))
         return {}
     out = {}
+    # Какой период просили — таблица сверяет с ним каждую сеть и не пускает
+    # в клетку число за другой период (2026-12-07).
+    if days == 1 or days in ("week", "month") or custom_day(days):
+        _note(folder, "want", "%s..%s" % tuple(d.isoformat() for d in report_span(
+            days if days != 1 else "day")))
     device.keep_awake(True)          # экран гаснет за ~30 с, а сетка грузится дольше
     try:
         for net in nets or config.STATS_APPS:

@@ -111,7 +111,7 @@ say("TikTok — числа нет, снимок в альбоме: модель 
     "TikTok: причина, а не «за вчера»")
 say("YouTube — числа нет, снимок в альбоме: модель зрения не ответила: HTTP 429" in text,
     "YouTube: причина")
-say("Threads — 1 418 (за 7 дней) — за день не прочитал: модель зрения не ответила: HTTP 429" in text,
+say("Threads — 1.418 (за 7 дней) — за день не прочитал: модель зрения не ответила: HTTP 429" in text,
     "Threads: видно, что 7 дней — это запасное, и почему")
 say("Instagram — 5" in text and "Facebook — 7" in text, "Instagram и Facebook не тронуты")
 say(sleeps == list(accstats.REREAD_PAUSES), f"три попытки с паузами ({sleeps})")
