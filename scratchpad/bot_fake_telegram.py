@@ -854,7 +854,7 @@ ask = last_text(GROUP, m, "за какой период")
 marks = json.loads(ask["reply_markup"]) if ask else {}
 datas = [b["callback_data"] for row in marks.get("inline_keyboard", []) for b in row]
 say(ask and str(ask.get("message_thread_id")) == str(STATS)
-    and datas == ["s:1", "s:week", "s:month", "s:-1"],
+    and datas == ["s:1", "s:week", "s:month", "s:-1", "s:date"],
     f"/stats без периода — спрашивает кнопками в теме «Статистика»: {datas}")
 say(not snapped, "пока не выбрали — не снимает")
 press(ask, "s:1", FRIEND, chat=GROUP)
@@ -890,6 +890,28 @@ ask = last_text(GROUP, m, "за какой период")
 press(ask, "s:2", FRIEND, chat=GROUP)
 say(wait(lambda: [p for _, p in FAKE.calls("editMessageText", m) if "за 2 дня" in str(p.get("text"))]),
     "кнопка «За 2 дня»")
+idle()
+print("\n--- /stats: свой день за последний месяц (2026-12-07) ---")
+two = (_dt.date.today() - _dt.timedelta(days=2))
+m = FAKE.mark()
+snapped.clear()
+say_to(GROUP, FRIEND, "/stats", thread=STATS)
+ask = last_text(GROUP, m, "за какой период")
+press(ask, "s:date", FRIEND, chat=GROUP)
+want_ = wait(lambda: last_text(GROUP, m, "Напиши дату"))
+say(want_ and json.loads(want_.get("reply_markup") or "{}").get("force_reply") is True
+    and str(want_.get("message_thread_id")) == str(STATS),
+    "«📅 Своя дата» — просит дату ответом в той же теме")
+m = FAKE.mark()
+say_to(GROUP, FRIEND, f"{two - _dt.timedelta(days=40):%d.%m.%Y}", thread=STATS)
+say(wait(lambda: last_text(GROUP, m, "больше месяца")) and not snapped, "дата старше месяца — отказ, не снимает")
+say_to(GROUP, FRIEND, f"{two:%d.%m.%Y}", thread=STATS)
+say(wait(lambda: snapped == [two.isoformat()]), f"дата ответом — снимает за неё: {snapped}")
+idle()
+m = FAKE.mark()
+snapped.clear()
+say_to(GROUP, FRIEND, f"/stats {two:%d.%m.%Y}", thread=STATS)
+say(wait(lambda: snapped == [two.isoformat()]), f"/stats ДД.ММ.ГГГГ — сразу за этот день: {snapped}")
 idle()
 m = FAKE.mark()
 moved = dict(ask, message_thread_id=str(LINKS))

@@ -1745,6 +1745,8 @@ def _handle(msg):
         return                                    # чужие игнорируются молча
 
     text = (msg.get("text") or msg.get("caption") or "").strip()
+    if msg.get("text") and take_stats_date(chat_id, sender, text):
+        return
     addressed = not group
     if group:
         text, addressed, other_bot = _for_me(text, msg)
@@ -2516,6 +2518,13 @@ def _command(text, addressed, chat_id, sender):
         if DAILY_WORDS.search(low):
             _cmd_daily_stats(low)
             return True
+        day, why = stats_date(text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else "")
+        if why:
+            send(why)
+            return True
+        if day:
+            _snap_stats(day)
+            return True
         days = stats_days(text)
         if days is None:
             _ask_stats_period()
@@ -2616,6 +2625,89 @@ def stats_days(text):
     return 0
 
 
+# Свой день (2026-12-07: «в сборе статистики выбирать кастомную дату в формате
+# 05.12.2026»). «/stats 05.12.2026» или кнопка «📅 Своя дата» — и дата
+# ответом. Один день, не диапазон. Вчера — это «за вчера» (со всеми его
+# поправками на сети, что досчитывают день позже), сегодня — ещё не посчитан.
+STATS_DATE = re.compile(r"(?<![\d.])(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?(?![\d.])")
+STATS_DATE_DAYS = 30         # только за последний месяц (так решили 07.12)
+STATS_DATE_WAIT = 15 * 60    # сколько ждём дату после кнопки
+STATS_DATE_ASK = ("📅 Напиши дату ответом на это сообщение — например, {example}.\n"
+                  "Можно любой день за последний месяц, до вчера. Или командой: /stats {example}")
+_DATE_WAIT = {}              # {(чат, человек): когда нажали «Своя дата»}
+
+
+def stats_date(text, today=None):
+    """Дата в «05.12.2026», «5.12.26», «05.12»: (значение, "") — 1 за вчера или
+    «2026-12-05»; (None, "") — даты в тексте нет; (None, причина) — дата есть,
+    но статистики за неё не снять."""
+    m = STATS_DATE.search(text or "")
+    if not m:
+        return None, ""
+    today = today or dt.date.today()
+    day, month, year = int(m.group(1)), int(m.group(2)), m.group(3)
+    year = int(year) + (2000 if len(year) == 2 else 0) if year else today.year
+    try:
+        when = dt.date(year, month, day)
+    except ValueError:
+        return None, f"Такой даты нет: {m.group(0)}. Напиши так: {_date_example(today)}"
+    if not m.group(3) and when > today:
+        when = when.replace(year=year - 1)          # «30.12» в январе — прошлый год
+    if when == today:
+        return None, ("За сегодня статистики ещё нет — сети считают день, когда он кончится. "
+                      "Самое позднее — вчера.")
+    if when > today:
+        return None, f"{when:%d.%m.%Y} ещё не наступило — самое позднее можно вчера."
+    if (today - when).days > STATS_DATE_DAYS:
+        return None, (f"{when:%d.%m.%Y} — больше месяца назад: можно день не раньше "
+                      f"{today - dt.timedelta(days=STATS_DATE_DAYS):%d.%m.%Y}.")
+    return (1 if when == today - dt.timedelta(days=1) else when.isoformat()), ""
+
+
+def _date_example(today=None):
+    return f"{(today or dt.date.today()) - dt.timedelta(days=2):%d.%m.%Y}"
+
+
+def _ask_stats_date(chat_id, thread, sender):
+    """Кнопка «📅 Своя дата»: просим дату ответом. Ответом — потому что в
+    группе у живого бота приватность: простое сообщение он не увидит, а
+    ответ на своё — увидит (force_reply сам ставит ответ)."""
+    _DATE_WAIT[(str(chat_id), str(sender or ""))] = time.time()
+    send(STATS_DATE_ASK.format(example=_date_example()), chat_id=chat_id, thread=thread,
+         markup=json.dumps({"force_reply": True,
+                            "input_field_placeholder": _date_example()}))
+
+
+def take_stats_date(chat_id, sender, text):
+    """Ответ на «📅 Своя дата». True — сообщение было им (и на него ответили)."""
+    key = (str(chat_id), str(sender or ""))
+    asked = _DATE_WAIT.get(key)
+    text = str(text or "").strip()
+    if asked is None or not text:
+        return False
+    if time.time() - asked > STATS_DATE_WAIT or text.startswith("/") \
+            or len(text) > 30 or not re.search(r"\d", text):
+        _DATE_WAIT.pop(key, None)           # пишет уже о другом — не перехватываем
+        return False
+    day, why = stats_date(text)
+    if not day and not why:
+        send(f"Не понял дату. Напиши так: {_date_example()}")
+        return True
+    if why:
+        send(why + " Напиши другую дату.")
+        return True
+    _DATE_WAIT.pop(key, None)
+    _snap_stats(day)
+    return True
+
+
+def _period_text(days):
+    """«за вчера», «за неделю…», «за 05.12.2026»."""
+    if isinstance(days, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", days):
+        return f"за {dt.date.fromisoformat(days):%d.%m.%Y}"
+    return STATS_PERIODS.get(days or 0, "")
+
+
 def _stats_markup():
     # «За 2 дня» и «Как обычно» убраны (2026-12-01: «нужно убрать»); старые
     # кнопки s:2 и s:0 под прежними сообщениями работают и дальше.
@@ -2623,7 +2715,8 @@ def _stats_markup():
         [{"text": "За вчера", "callback_data": "s:1"},
          {"text": "За неделю", "callback_data": "s:week"}],
         [{"text": "За прошлый месяц", "callback_data": "s:month"},
-         {"text": "За год", "callback_data": "s:-1"}]]}, ensure_ascii=False)
+         {"text": "За год", "callback_data": "s:-1"}],
+        [{"text": "📅 Своя дата", "callback_data": "s:date"}]]}, ensure_ascii=False)
 
 
 def _ask_stats_period():
@@ -2652,7 +2745,7 @@ def _snap_stats(days=None, say=None):
     say = say or send
     address = reply_address()
     role = getattr(_REPLY, "role", None) or "stats"
-    period = STATS_PERIODS.get(days or 0, "")
+    period = _period_text(days)
     what = "статистику со всех сетей" + (f" {period}" if period else "")
 
     def work():
@@ -2678,7 +2771,8 @@ def _snap_stats(days=None, say=None):
 
     # Живьём на Redmi 2026-10-22: за 1 день все три сети — 5 минут (выбор
     # дат в календарях), обычный снимок — около трёх.
-    soon = "5–7 минут" if days in ("week", "month") else "5 минут" if days else "3–4 минуты"
+    soon = "5–7 минут" if days in ("week", "month") or isinstance(days, str) \
+        else "5 минут" if days else "3–4 минуты"
     if SUBMIT is None:
         say(f"Снимаю {what} — пришлю снимками через {soon}.")
         work()
@@ -2710,6 +2804,11 @@ def _stats_button(cq, data, chat_id, message_id, group, thread):
         return
     _call("answerCallbackQuery", {"callback_query_id": cq.get("id", "")}, timeout=10)
     value = data.split(":", 1)[1]
+    if value == "date":
+        # Кнопки остаются: передумал — нажмёт готовый период.
+        sender = str((cq.get("from") or {}).get("id", "") or chat_id)
+        _ask_stats_date(chat_id, thread, sender)
+        return
     try:
         days = value if value in ("week", "month") else (int(value) or None)
     except ValueError:

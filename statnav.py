@@ -558,10 +558,12 @@ DAY_GOAL = ("на ЭТОМ экране статистики выбрать пе
             "день → «Применить»). Цель достигнута, когда вверху показан только этот день")
 
 
-def pick_day(net, package, snap, accept, day, ver="", log=None):
+def pick_day(net, package, snap, accept, day, ver="", log=None, remember=True):
     """Выбрать на открытой статистике один день. accept(период) -> True,
     если подпись периода — нужный день. {"path", "period", "views", "how"}
-    или None (тогда остаётся то, что было)."""
+    или None (тогда остаётся то, что было). remember=False — свой день
+    («/stats 05.12.2026»): запомненный путь ведёт ко вчера, его не
+    повторяем и найденным не затираем."""
     if not (config.STATS_SELF_NAV and vision.available()[0]):
         return None
     app = GOALS[net][0]
@@ -584,7 +586,7 @@ def pick_day(net, package, snap, accept, day, ver="", log=None):
             pass
         return None
 
-    if route.get("steps") and replay(route["steps"], w, h, keep=gold):
+    if remember and route.get("steps") and replay(route["steps"], w, h, keep=gold):
         got = check("день выбран по запомненному пути")
         if got:
             return got
@@ -598,6 +600,9 @@ def pick_day(net, package, snap, accept, day, ver="", log=None):
     if not got:
         _say(log, f"  [путь] {app}: модель сказала «готово», но на снимке не {day}")
         return None
+    if not remember:
+        _say(log, f"  [путь] {app}: {day} выбран за {len(steps)} шаг(а)")
+        return got
     routes = load_routes()
     routes[key] = {"steps": steps, "ver": ver, "learned": dt.date.today().isoformat(), "ok": 0}
     _save_routes(routes)
