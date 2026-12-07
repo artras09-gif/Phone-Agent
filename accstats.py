@@ -176,12 +176,12 @@ def _settled(wait=20.0):
     """Дерево экрана, когда сетка догрузилась: у Instagram вместо плиток
     сперва серые заглушки (`clips_grid_shimmer…`, живьём держались ~16 с), и
     чисел в них нет."""
-    end = time.time() + wait
+    end = time.monotonic() + wait
     while True:
         nodes = ui.dump(retries=2, tolerant=True)
         loading = any("shimmer" in (n.rid or "").lower() or "loading" in (n.rid or "").lower()
                       for n in nodes or [])
-        if not loading or time.time() > end:
+        if not loading or time.monotonic() > end:
             return nodes
         time.sleep(1.0)
 
@@ -430,14 +430,14 @@ def _read_profile(net, cfg, result):
     w, h = adb.screen_size()
 
     def find(step, wait):
-        end = time.time() + wait
+        end = time.monotonic() + wait
         nodes = []
         while True:
             check_stopped()
             nodes = ui.dump(retries=1, tolerant=True)
             check_stopped()
             node = _pick(nodes, step["find"], h, step.get("bottom"), step.get("exact"))
-            if node is not None or time.time() > end:
+            if node is not None or time.monotonic() > end:
                 return node, nodes
             abort.sleep(0.7)
 
@@ -1004,15 +1004,15 @@ def _wait_clean(tiles=False, limit=10.0):
     """Перед снимком: всплывашка приложения ушла и экран перестал меняться
     (превью догрузились). Плитки — ещё и не почти сплошь чёрные: Instagram
     рисует сетку чёрными квадратами, пока не придут превью (живьём 22.10)."""
-    end = time.time() + limit
-    while time.time() < end:
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
         nodes = ui.dump(retries=1, tolerant=True)
         h = max((n.bounds[3] for n in nodes or []), default=2400) or 2400
         if not any(BANNER.search(f"{n.text} {n.desc}") and n.bounds[1] < h * 0.25 for n in nodes or []):
             break
         time.sleep(1.0)
     prev = _screen_sample()
-    while prev is not None and time.time() < end:
+    while prev is not None and time.monotonic() < end:
         time.sleep(1.0)
         cur = _screen_sample()
         if cur is None:
@@ -2149,7 +2149,13 @@ def _tt_span(days, w, h, blind=False):
     first, last = _tt_want(days)
     yesterday = dt.date.today() - dt.timedelta(days=1)
     text = None
-    for shift in (1, 0):
+    # Свой день — сначала как есть (07.12, 10.11): за давний день TikTok
+    # пишет «Data is processing» и убирает ряд периодов, второй раз календарь
+    # не открыть, — а сдвига у давних дней нет, и «на день позже» навсегда
+    # оставляло чужой день. У свежего дня сдвиг есть, но и ряд на месте —
+    # вторая попытка «на день позже» проходит.
+    order = (0, 1) if custom_day(days) else (1, 0)
+    for shift in order:
         pick = (first + dt.timedelta(days=shift), min(last + dt.timedelta(days=shift), yesterday))
         if blind:
             if not _tt_blind_calendar(w, h):
@@ -2169,8 +2175,8 @@ def _tt_span(days, w, h, blind=False):
                 return text
             text = _tt_range_text(ui.dump(retries=2, tolerant=True), h)
         got = _range_of(text)
-        if got is None or got[0] != pick[0]:
-            return text                               # сдвиг есть (или подписи нет)
+        if got is None or got[0] == first:
+            return text                               # нужный день встал (или подписи нет)
     return text
 
 
@@ -2749,9 +2755,9 @@ def _shot_tiktok(folder, w, h, days=None):
     # «Join», «More ways to get paid»), касание по «Аналитике» пропадает —
     # живьём 05.11 вместо неё снялась главная, а по загруженной то же
     # касание открыло «Аналитику» сразу.
-    end = time.time() + 10
+    end = time.monotonic() + 10
     home = ui.dump(retries=2, tolerant=True)
-    while time.time() < end and sum(1 for n in home or [] if _label(n) and _sized(n)) < 6:
+    while time.monotonic() < end and sum(1 for n in home or [] if _label(n) and _sized(n)) < 6:
         human.pause(1, 1.5)
         home = ui.dump(retries=2, tolerant=True)
     title = studio_title()
@@ -2773,14 +2779,14 @@ def _shot_tiktok(folder, w, h, days=None):
     open_card(home, title)
     # Ждём, а не смотрим один раз: на медленном телефоне или в плохой сети
     # «Аналитика» грузится дольше, и программа принимала её за «не открылась».
-    nodes, start = [], time.time()
+    nodes, start = [], time.monotonic()
     end, again = start + 16, True
-    while time.time() < end:
+    while time.monotonic() < end:
         human.pause(2, 2.5)
         nodes = ui.dump(retries=2, tolerant=True)
         if _tt_analytics_open(nodes, h) or _tt_blind_row(nodes, w, h) or _tt_bare(nodes, w, h):
             break
-        if again and time.time() - start > 6 and (title := studio_title()) is not None:
+        if again and time.monotonic() - start > 6 and (title := studio_title()) is not None:
             again = False                  # всё ещё главная — стрелка не сработала
             open_card(nodes, title, arrow=False)      # тогда — по самой карточке
     # Вкладки есть, а ряда периодов нет: либо он ещё едет, либо его не будет
@@ -3020,21 +3026,39 @@ YT_SPANS = (28, 90)
 YT_TRIES = 7
 
 
+WALK = {"why": ""}          # почему `_walk_chart` не дошёл до дня — для отчёта
+
+
 def _walk_chart(day, x, pitch, lo, hi, read, tries=YT_TRIES):
     """Палец по графику к дню `day`. read(x) — касание (или удержание) в x и
     подсказка: (дата, …) или None. Ответ read за `day` или None — подсказка
     так и не встала на него. pitch — шаг дня в px по расчёту; уточняется по
     двум прочитанным подсказкам."""
     was = None                                         # (x, дата) прошлого касания
+    WALK["why"] = ""
     for _ in range(tries):
         x = int(min(max(x, lo), hi))
         got = read(x)
         if got is None or got[0] is None:
-            # Касание по той же точке прячет подсказку — коснёмся рядом.
-            x -= 1 if was is None or x != was[0] else -1
+            # Подсказки нет. Касание по той же точке прячет подсказку — рядом,
+            # на пиксель. А первое касание мимо (07.12: расчёт для 10.11 ушёл
+            # левее графика, и 7 попыток по пикселю так и не вернулись на
+            # него) — на день внутрь графика.
+            if was is not None and x == was[0]:
+                x -= 1
+            else:
+                x += int(max(pitch, 2)) if x - lo < hi - x else -int(max(pitch, 2))
             continue
         if got[0] == day:
             return got
+        # Палец у края, а день на подсказке всё ещё не с той стороны — нужного
+        # дня на графике нет (07.12: у Threads данные только с 14.11).
+        if x <= lo + 2 and got[0] > day:
+            WALK["why"] = f"на графике данные только с {got[0]:%d.%m}"
+            return None
+        if x >= hi - 2 and got[0] < day:
+            WALK["why"] = f"на графике последний день — {got[0]:%d.%m}"
+            return None
         if was is not None and was[1] != got[0] and was[0] != x:
             pitch = max(1.0, abs((x - was[0]) / (got[0] - was[1]).days))   # шаг по двум касаниям
         was = (x, got[0])
@@ -3082,7 +3106,7 @@ def _yt_pick_day(day, w, h):
 
     if _walk_chart(day, x2 - 3, (x2 - x1 - 155) / max(span - 1, 1), x1 + 2, x2 - 3, read):
         return span, ""
-    return span, f"подсказка на графике так и не встала на {day:%d.%m}"
+    return span, WALK["why"] or f"подсказка на графике так и не встала на {day:%d.%m}"
 
 
 def _yt_chip(w, h, test):
@@ -3529,9 +3553,9 @@ def _ig_open_calendar(w):
     второго — тот же экран открылся сразу). Список ещё открыт — жмём пункт
     ещё раз."""
     for _ in range(3):
-        end = time.time() + 5
+        end = time.monotonic() + 5
         nodes = []
-        while time.time() < end:
+        while time.monotonic() < end:
             nodes = ui.dump(retries=2, tolerant=True)
             if _ig_calendar_open(nodes, w):
                 return True
@@ -3661,10 +3685,10 @@ def _ig_wait_views(h, wait=25.0):
     держатся они дольше прежней паузы в 5–6 секунд. Живьём 12.11 (первый
     телефон, неделя): в альбом ушёл снимок одних заглушек, а в чат — «числа
     нет». Снимать можно, когда число уже на экране."""
-    end = time.time() + wait
+    end = time.monotonic() + wait
     while True:
         views = _ig_views(ui.dump(retries=2, tolerant=True), h)
-        if views or time.time() > end or abort.requested():
+        if views or time.monotonic() > end or abort.requested():
             return views
         human.pause(1.5, 2)
 
@@ -3781,12 +3805,12 @@ def _fb_tiles(nodes, h):
 
 def _fb_wait(test, wait=10.0):
     """Дерево, в котором нашёлся узел test(n), и сам узел — или (дерево, None)."""
-    end = time.time() + wait
+    end = time.monotonic() + wait
     nodes = []
     while True:
         nodes = ui.dump(retries=1, tolerant=True)
         node = next((n for n in nodes or [] if _sized(n) and test(n)), None)
-        if node is not None or time.time() > end:
+        if node is not None or time.monotonic() > end:
             return nodes, node
         time.sleep(0.8)
 
@@ -3886,9 +3910,9 @@ def _fb_refresh(w, h, wait=10.0):
     она показывала график из одной точки «Nov 5, 129» и за 38 секунд сама не
     обновилась. Протяжка вниз — и через 2 секунды график до вчерашнего дня."""
     adb.shell(f"input swipe {w // 2} {int(h * 0.35)} {w // 2} {int(h * 0.8)} 400", check=False)
-    end = time.time() + wait
+    end = time.monotonic() + wait
     nodes = []
-    while time.time() < end:
+    while time.monotonic() < end:
         human.pause(1.5, 2)
         nodes = ui.dump(retries=2, tolerant=True)
         if _fb_chart(nodes, w, h) is not None:
@@ -4037,6 +4061,13 @@ def _fb_dashboard(folder, w, h, days):
             picked = opt.desc.strip()
             ui.tap_node(opt)
             human.pause(4, 5)
+            # Facebook 589 (07.12) после выбора шторку «Date ranges» не
+            # закрывает: график под ней, касания по «графику» шли в шторку,
+            # и свой день не находился. Список ещё на экране — закрыть.
+            if any(n.clickable and re.match(FB_RANGES[want], (n.desc or "").strip(), re.I)
+                   for n in ui.dump(retries=2, tolerant=True) or []):
+                device.back()
+                human.pause(1.5, 2)
         else:
             if last is not None:
                 stale = f"список периодов Facebook устарел: кончается {last:%d.%m}"
@@ -4091,7 +4122,7 @@ def _fb_dashboard(folder, w, h, days):
             _note(folder, "facebook_end", day.isoformat())
         else:
             stale = (stale + "; " if stale else "") + \
-                f"за {day:%d.%m.%Y} выбрать не вышло — подсказка на графике не встала на этот день"
+                f"за {day:%d.%m.%Y} выбрать не вышло — " + (WALK["why"] or "подсказка на графике не встала на этот день")
     elif not days and value is not None:
         views, when = _num(value.text), "последние 28 дней"
     if views:
@@ -4354,7 +4385,9 @@ def _th_pick_day(folder, nodes, day, shown, w, h):
                and h * 0.3 < n.bounds[1] < h * 0.95) + int(w * 0.012)
     pitch = max(1.0, (spot[0] - left) / max(shown - 1, 1))
     start = spot[0] - int(round(((dt.date.today() - dt.timedelta(days=1)) - day).days * pitch))
-    got = _walk_chart(day, start, pitch, int(w * 0.05), w - int(w * 0.03), lambda x: _hold_tip(
+    # Левая граница — первая точка графика, а не край экрана: левее неё
+    # подсказка не всплывает (07.12: палец у x=81 при графике от 178).
+    got = _walk_chart(day, start, pitch, left, w - int(w * 0.03), lambda x: _hold_tip(
         x, spot[1], "com.instagram.barcelona", os.path.join(folder, TH_TIP_FILE), TH_ASK, "Threads"))
     if got is None:
         return None
@@ -4389,8 +4422,8 @@ def _th_pick(want):
     ui.tap_node(chips[0][1])
     # Список открыт — когда на экране все четыре периода сразу. На самом экране
     # их два («Profile» и «Posts»): «90 days» блока «Posts» — не пункт списка.
-    item, end = None, time.time() + 6
-    while item is None and time.time() < end:
+    item, end = None, time.monotonic() + 6
+    while item is None and time.monotonic() < end:
         time.sleep(0.7)
         found = _th_periods(ui.dump(retries=1, tolerant=True))
         if len({days for days, _ in found}) >= 4:
@@ -4434,9 +4467,17 @@ def _shot_threads(folder, w, h, days=None):
             _views_note(folder, "threads", got[1], f"{day:%d.%m}")
             _note(folder, "threads", f"за {day:%d.%m} — число из подсказки на графике")
         else:
+            # Последний снимок удержания — подсказка за ЧУЖОЙ день. Оставить
+            # его нельзя: `_reread` дочитывал с него число и выдавал его за
+            # итог (07.12: просили 10.11 — в таблице «1 135 за 14.11»).
+            try:
+                os.remove(os.path.join(folder, TH_TIP_FILE))
+            except OSError:
+                pass
             path = _snap(folder, "threads")
-            _note(folder, "threads", f"за {day:%d.%m.%Y} выбрать не вышло — подсказка на графике "
-                  f"не встала на этот день; на снимке — последние {shown or '?'} дней")
+            _note(folder, "threads", f"за {day:%d.%m.%Y} выбрать не вышло — "
+                  + (WALK["why"] or "подсказка на графике не встала на этот день")
+                  + f"; на снимке — последние {shown or '?'} дней")
         device.back()                               # к профилю
         human.pause(0.8, 1.2)
         return got[2] if got is not None else path

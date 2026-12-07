@@ -263,5 +263,26 @@ check("подсказка не прочлась — снимок периода,
       path and not notes.get("threads_views") and "выбрать не вышло" in notes.get("threads", "")
       and "последние 30 дней" in notes.get("threads", ""))
 
+print("\n--- палец по графику: края (живьём 07.12) ---")
+# График: точки от x=200 (14.11) с шагом 40 px до x=1000; левее 200 подсказки нет.
+first_day = dt.date(2026, 11, 14)
+
+
+def chart_read(x, touched):
+    touched.append(x)
+    if x < 200:
+        return None
+    return first_day + dt.timedelta(days=round((x - 200) / 40)), "5"
+
+
+touched = []
+got = accstats._walk_chart(dt.date(2026, 11, 10), 60, 40, 200, 1000, lambda x: chart_read(x, touched))
+check(f"дня нет на графике — сразу честное «нет»: {accstats.WALK['why']} ({len(touched)} касаний)",
+      got is None and "только с 14.11" in accstats.WALK["why"] and len(touched) <= 3)
+touched = []
+got = accstats._walk_chart(dt.date(2026, 11, 20), 60, 40, 0, 1000, lambda x: chart_read(x, touched))
+check(f"первое касание мимо графика — шаг на день внутрь, а не на пиксель: {touched}",
+      got is not None and got[0] == dt.date(2026, 11, 20) and touched[1] - touched[0] >= 40)
+
 print("ВСЁ СХОДИТСЯ" if ok else "ЕСТЬ ОШИБКИ")
 sys.exit(0 if ok else 1)

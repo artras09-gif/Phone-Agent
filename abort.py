@@ -134,9 +134,12 @@ def sleep(seconds, step=0.2):
         return _EVENT.is_set()
     if _EVENT.wait(0):
         return True
-    deadline = time.time() + seconds
+    # Монотонное время, не часы: 07.12 часы ПК прыгнули назад на 20 минут
+    # (синхронизация времени), и пауза в 3 с ждала, пока они догонят, —
+    # съёмка статистики стояла 20 минут на открытии приложения.
+    deadline = time.monotonic() + seconds
     while True:
-        left = deadline - time.time()
+        left = deadline - time.monotonic()
         if left <= 0:
             return False
         if _EVENT.wait(min(step, left)):

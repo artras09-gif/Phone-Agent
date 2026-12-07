@@ -305,6 +305,7 @@ adb.current_app = lambda: (FRONT[0], "")
 print("\n--- перед снимком: всплывашка ушла, экран успокоился (альбом пользователя 22.10) ---")
 clock = [0.0]
 accstats.time.time = lambda: clock[0]
+accstats.time.monotonic = lambda: clock[0]   # ожидания — по монотонным часам (07.12)
 accstats.time.sleep = lambda s: clock.__setitem__(0, clock[0] + s)
 banner = [N("КОЧЕР [Sativa] подписался(ась) на вас.", b=(300, 120, 900, 200)),
           N("Добавить в ответ", b=(900, 120, 1050, 200), clickable=True)]

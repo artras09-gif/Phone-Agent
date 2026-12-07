@@ -144,9 +144,9 @@ def wait_any(selectors, timeout=20, interval=0.7):
     get idle state», и это не повод ронять весь маршрут — просто на этом
     круге дерева нет, ждём следующего.
     """
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     nodes = []
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         nodes = dump(retries=1, tolerant=True)
         node = find_any(nodes, selectors)
         if node is not None:

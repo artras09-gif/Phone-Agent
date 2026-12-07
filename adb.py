@@ -153,8 +153,8 @@ def _hold_port(port, settle, grab=5.0):
     import threading
 
     sock = None
-    end = time.time() + grab
-    while time.time() < end:
+    end = time.monotonic() + grab
+    while time.monotonic() < end:
         candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             candidate.bind(("127.0.0.1", port))
@@ -167,10 +167,10 @@ def _hold_port(port, settle, grab=5.0):
     if sock is None:
         return False                 # порт снова занят: сервер уже подняли
     sock.settimeout(0.2)
-    stop = time.time() + settle
+    stop = time.monotonic() + settle
 
     def bounce():
-        while time.time() < stop:
+        while time.monotonic() < stop:
             try:
                 conn, _ = sock.accept()
                 conn.close()

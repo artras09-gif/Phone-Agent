@@ -183,8 +183,8 @@ def hide_keyboard():
     # сухой прогон TikTok встал с «не нашёл ФИНАЛЬНУЮ КНОПКУ», а на снимке —
     # редактор с «Ваша история» и «Далее». Если клавиатура так и не ушла,
     # оставляем как есть: финальная кнопка обычно видна и над ней.
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
         time.sleep(0.25)
         if not keyboard_shown():
             return True
@@ -545,8 +545,8 @@ def close_overlays(packages, keep=None):
 
 
 def wait_for_app(package, timeout=25):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         pkg, _ = adb.current_app()
         if pkg == package:
             return True
