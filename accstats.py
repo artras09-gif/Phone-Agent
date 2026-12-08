@@ -1113,6 +1113,14 @@ def _ig_views(nodes, h):
     for label in texts:
         if label.text.strip() in IG_VIEWS:
             value = _value_below(texts, label, dx=30)
+            if value is None:
+                # Новый экран (08.12): «Views» и число под ним — по центру, и
+                # число шире подписи — слева от неё.
+                cx = (label.bounds[0] + label.bounds[2]) // 2
+                value = next((n for n in texts if NUMBER.match(n.text.strip())
+                              and not n.text.strip().endswith("%")
+                              and 0 <= n.bounds[1] - label.bounds[3] <= 80
+                              and n.bounds[0] <= cx <= n.bounds[2]), None)
             if value is not None:
                 return _num(value.text)
     return ""
@@ -1481,7 +1489,11 @@ def numbers_table(folder, head, nets=None):
         span = _when_span(when, taken)
         if want and (span is None or not _span_ok(net, span, want)):
             cells[net] = ["нет", planned]
-            notes.append(f"{TITLES[net]}: на экране {number} за {when or 'неизвестный период'} — "
+            # Почему нужный период не взялся — из заметки сети (08.12: было
+            # только «не беру», и не понять, что сломалось).
+            why = re.search(r"за [^;]*выбрать не вышло[^;]*", said.get(SHOT_FILES[net]) or "")
+            notes.append(f"{TITLES[net]}: " + (why.group(0).strip() + "; " if why else "")
+                         + f"на экране {number} за {when or 'неизвестный период'} — "
                          f"не за {planned}, в таблицу не беру")
             continue
         if span is not None:
@@ -2818,7 +2830,7 @@ def _tt_retry_error(h, tries=3):
     return not any(TT_ERROR.search(_label(n)) for n in ui.dump(retries=2, tolerant=True) or [])
 
 
-def _shot_tiktok(folder, w, h, days=None):
+def _shot_tiktok(folder, w, h, days=None, again=False):
     """С своего профиля: ☰ → TikTok Studio → «Статистика» → снимок."""
     menu = _menu_icon(ui.dump(retries=2, tolerant=True), w, h)
     if menu is None:
@@ -2826,8 +2838,26 @@ def _shot_tiktok(folder, w, h, days=None):
         return None
     ui.tap_node(menu)
     human.pause(1.5, 2.2)
-    studio = _pick(ui.dump(retries=2, tolerant=True), [TT_TITLE], h, exact=True) or \
-        next((n for n in ui.dump(retries=1, tolerant=True) if _label(n) == TT_TITLE), None)
+    studio = None
+    for attempt in range(3):
+        # Меню догружается не сразу (08.12: «в меню профиля нет TikTok
+        # Studio», а в соседних прогонах пункт был) — ждём и смотрим ещё; не
+        # появился — меню закрыть и открыть заново.
+        for _ in range(3):
+            studio = _pick(ui.dump(retries=2, tolerant=True), [TT_TITLE], h, exact=True) or \
+                next((n for n in ui.dump(retries=1, tolerant=True) if _label(n) == TT_TITLE), None)
+            if studio is not None:
+                break
+            human.pause(1.5, 2)
+        if studio is not None or attempt == 2:
+            break
+        device.back()
+        human.pause(1.5, 2)
+        menu = _menu_icon(ui.dump(retries=2, tolerant=True), w, h)
+        if menu is None:
+            break
+        ui.tap_node(menu)
+        human.pause(2, 3)
     if studio is None:
         device.back()
         _note(folder, "tiktok", "в меню профиля нет TikTok Studio")
@@ -2901,6 +2931,15 @@ def _shot_tiktok(folder, w, h, days=None):
             home = ui.dump(retries=2, tolerant=True)
         open_card(home, studio_title())
         nodes = wait_open(studio_title())
+    if not opened(nodes) and studio_title() is not None and not again:
+        # Обновление не помогло (08.12: главная так и осталась пустой) —
+        # выйти из Studio и зайти заново через меню профиля, один раз.
+        device.back()
+        human.pause(2, 3)
+        if _menu_icon(ui.dump(retries=2, tolerant=True), w, h) is None:
+            device.back()                      # ещё и шторка меню — к профилю
+            human.pause(1.5, 2)
+        return _shot_tiktok(folder, w, h, days, again=True)
     # Вкладки есть, а ряда периодов нет: либо он ещё едет, либо его не будет
     # вовсе (статистику аккаунта TikTok ещё считает). Даём ему время.
     for _ in range(3):
@@ -3438,9 +3477,18 @@ def _shot_youtube_studio(folder, w, h, days):
         # Прошлая неделя пн–вс — суммой дневных подсказок: «7D» у Studio —
         # последние 7 дней, в будни это дни текущей недели (2026-12-07).
         first, last = report_span("week")
-        total, span, why = _yt_sum(first, last, w, h)
+        total, span, why = None, 28, ""
+        if last == dt.date.today() - dt.timedelta(days=1) and _yt_chip(w, h, YT_WEEK.match):
+            # Понедельник: «7D» — ровно прошлая неделя (07.12: 13 843 и сумма
+            # по дням 13 843). Одно касание вместо семи (просьба 08.12).
+            shot = _snap(folder, "youtube")
+            views, _ = _yt_views(_yt_read(shot)) if shot else ("", None)
+            total, span = _full_views(views), 7
+        if total is None:
+            total, span, why = _yt_sum(first, last, w, h)
         if total is not None:
-            note = f"за {_span(first, last)}: сумма дневных чисел графика ({span} дней)"
+            note = (f"за {_span(first, last)}: «7D» Studio — ровно прошлая неделя" if span == 7 else
+                    f"за {_span(first, last)}: сумма дневных чисел графика ({span} дней)")
             period = "за " + _span(first, last)
             _note(folder, "youtube_sum", str(total))
         else:
@@ -3774,10 +3822,203 @@ def _ig_open_calendar(w):
     return _ig_calendar_open(ui.dump(retries=2, tolerant=True), w)
 
 
+# Новый экран «Views» Instagram (живьём 08.12, второй телефон; приложение не
+# обновлялось — экран сменили на стороне Instagram): слева кнопка «Last 7 days
+# ▾», справа даты «Dec 1 - Dec 7», по центру «Views» и под ним «315,789».
+# Кнопка открывает шторку: «Cancel · Dec 1 - Dec 7 · Update», готовые «Last
+# 7/14/30/60 days» и календарь по месяцам («December 2026»), где дни —
+# просто надписи. Старый выбор («Custom» в списке справа) там не находился,
+# и в отчёт уходило «не нашёл выбор периода».
+IG_NEW_CHIP = re.compile(r"^((last|последние|últimos)\s+\d+\s+\w+|custom|свой период|personalizado)$", re.I)
+IG_UPDATE = ["Update", "Обновить", "Actualizar"]
+IG_CANCEL = ["Cancel", "Отмена", "Cancelar"]
+
+
+def _ig_new_chip(nodes, w, h):
+    """Кнопка периода нового экрана «Views» — по месту, а не по подписи: слева
+    в той же строке, где справа даты периода. Подпись бывает любой: «Last 7
+    days», «Custom», «Previous month» (08.12: после выбора ноября)."""
+    top = [n for n in nodes or [] if _sized(n) and h * 0.08 < n.bounds[1] < h * 0.25]
+    dates = next((n for n in top if n.bounds[0] > w * 0.5 and _mbs_range_of(_label(n))), None)
+    if dates is not None:
+        chip = next((n for n in top if n.bounds[0] < w * 0.5 and _label(n) and not n.clickable
+                     and abs(n.bounds[1] - dates.bounds[1]) < 40), None)
+        if chip is not None:
+            return chip
+    return next((n for n in top if IG_NEW_CHIP.match(_label(n)) and n.bounds[0] < w * 0.5), None)
+
+
+def _ig_new_shown(nodes, h, top, bottom):
+    """Даты в строке между top и bottom (по y): «Dec 1 - Dec 7» -> (первый, последний)."""
+    for n in nodes or []:
+        if top <= n.bounds[1] <= bottom:
+            span = _mbs_range_of(_label(n))
+            if span:
+                return span
+    return None
+
+
+def _ig_new_map(nodes, h, below):
+    """Дни календаря в шторке: {дата: узел}. Дата — по заголовку месяца над
+    числом («December 2026»)."""
+    heads = []
+    for n in nodes or []:
+        label = _label(n)
+        year = re.search(r"\b(20\d\d)\b", label) if MONTH_HEAD.search(label) else None
+        month = next((k for k, words in MONTH_WORDS.items() if re.search(words, label, re.I)), None) \
+            if year else None
+        if month:
+            heads.append((n.bounds[3], int(year.group(1)), month))
+    out = {}
+    for n in nodes or []:
+        label = _label(n)
+        if not re.fullmatch(r"\d{1,2}", label) or n.bounds[1] < below:
+            continue
+        head = max((hd for hd in heads if hd[0] <= n.bounds[1]), default=None)
+        if head is None:
+            # Выше первого видимого заголовка — предыдущий месяц: его
+            # заголовок уехал за верх шторки (08.12: дни ноября над
+            # «December 2026» без своего «November 2026»).
+            first = min(heads, default=None)
+            if first is None:
+                continue
+            year, month = (first[1], first[2] - 1) if first[2] > 1 else (first[1] - 1, 12)
+            head = (0, year, month)
+        try:
+            out[dt.date(head[1], head[2], int(label))] = n
+        except ValueError:
+            pass
+    return out
+
+
+def _ig_new_pick(first, last, w, h):
+    """В шторке нового экрана выбрать first..last (не меньше двух дней — один
+    день Instagram здесь не даёт: после касания «Dec 3 -», и «Update» не
+    срабатывает) и «Update». Проверка — по датам справа на экране.
+    (True, "") или (False, почему)."""
+    chip = _ig_new_chip(ui.dump(retries=2, tolerant=True), w, h)
+    if chip is None:
+        return False, "кнопки периода на экране нет"
+    ui.tap_node(chip)
+    upd, nodes = _mbs_wait(lambda n: _label(n) in IG_UPDATE, 8)
+    if upd is None:
+        return False, "шторка выбора дат не открылась"
+    head_row = (upd.bounds[1] - 10, upd.bounds[3] + 10)
+    below = max((n.bounds[3] for n in nodes if IG_NEW_CHIP.match(_label(n))
+                 and n.bounds[1] > upd.bounds[3]), default=upd.bounds[3])
+
+    def tap_day(day):
+        for _ in range(12):
+            got = _ig_new_map(ui.dump(retries=2, tolerant=True), h, below)
+            if day in got:
+                y = got[day].center[1]
+                # У края списка число прячется под шапкой шторки или под
+                # нижней кромкой — касание закрывало шторку (08.12, 30.11
+                # после прокрутки). Сначала подтянуть к середине.
+                if y < below + 200 or y > h * 0.88:
+                    y1, y2 = (0.5, 0.65) if y < below + 200 else (0.65, 0.5)
+                    adb.shell(f"input swipe {w // 2} {int(h * y1)} {w // 2} {int(h * y2)} 400",
+                              check=False)
+                    human.pause(1, 1.4)
+                    continue
+                ui.tap_node(got[day])
+                human.pause(0.8, 1.2)
+                return True
+            if not got:
+                return False
+            # Месяцы сверху вниз: нужный день раньше видимых — палец вниз.
+            y1, y2 = (0.45, 0.8) if day < min(got) else (0.8, 0.45)
+            adb.shell(f"input swipe {w // 2} {int(h * y1)} {w // 2} {int(h * y2)} 500", check=False)
+            human.pause(1, 1.4)
+        return False
+
+    for day in (first, last):
+        if not tap_day(day):
+            device.back()
+            return False, f"в календаре нет {day:%d.%m.%Y}"
+    def head():
+        # Шапку ищем каждый раз заново: прокрутка разворачивает шторку, и
+        # «Cancel · даты · Update» уезжают вверх (08.12, месяц).
+        nodes = ui.dump(retries=2, tolerant=True) or []
+        upd = next((n for n in nodes if _label(n) in IG_UPDATE), None)
+        return _ig_new_shown(nodes, h, upd.bounds[1] - 10, upd.bounds[3] + 10) if upd else None
+
+    shown = head()
+    if shown != (first, last):
+        device.back()
+        return False, (f"в календаре встало {_span(*shown)}, а не {_span(first, last)}" if shown
+                       else "не прочёл, какие даты встали в календаре")
+    upd = next((n for n in ui.dump(retries=2, tolerant=True) or [] if _label(n) in IG_UPDATE), upd)
+    ui.tap_node(upd)
+    human.pause(4, 5)
+    on_screen = None
+    for _ in range(6):                     # экран перерисовывается не сразу (08.12, месяц)
+        nodes = ui.dump(retries=2, tolerant=True) or []
+        chip = _ig_new_chip(nodes, w, h)
+        on_screen = _ig_new_shown(nodes, h, chip.bounds[1] - 30, chip.bounds[3] + 30) if chip else None
+        if on_screen == (first, last):
+            return True, ""
+        human.pause(1.5, 2)
+    return False, f"после «Update» на экране {_span(*on_screen) if on_screen else 'другие даты'}"
+
+
+def _ig_new_period(days, chip, w, h):
+    """Период на новом экране «Views». Пояснение или None (почему — в IG_PICKED).
+    Один день — разностью двух периодов: (D-2…D) минус (D-2…D-1); просмотры
+    по дням складываются, а числа Instagram здесь пишет целиком."""
+    if not days:
+        return ""
+    if days == ALL_TIME:
+        ui.tap_node(chip)
+        upd, nodes = _mbs_wait(lambda n: _label(n) in IG_UPDATE, 8)
+        presets = [(int(re.search(r"\d+", _label(n)).group()), n) for n in nodes or []
+                   if IG_NEW_CHIP.match(_label(n)) and re.search(r"\d+", _label(n))
+                   and upd is not None and n.bounds[1] > upd.bounds[3]]
+        if not presets:
+            device.back()
+            IG_PICKED["why"] = "в шторке нет готовых периодов"
+            return None
+        most, node = max(presets, key=lambda p: p[0])
+        ui.tap_node(node)
+        human.pause(1, 1.5)
+        ui.tap_node(upd)
+        human.pause(4, 5)
+        IG_PICKED["days"] = most
+        return f"последние {most} дней — года статистика Instagram не показывает"
+    yesterday = dt.date.today() - dt.timedelta(days=1)
+    first, last = (yesterday - dt.timedelta(days=1), yesterday) if days == 2 else \
+        report_span(days if days != 1 else "day")
+    if first < last:
+        ok, why = _ig_new_pick(first, last, w, h)
+        if not ok:
+            IG_PICKED["why"] = why
+            return None
+        IG_PICKED["span"] = (first, last)
+        return ""
+    # Один день.
+    base = first - dt.timedelta(days=2)
+    ok, why = _ig_new_pick(base, first - dt.timedelta(days=1), w, h)
+    small = _full_views(_ig_wait_views(h)) if ok else None
+    if ok and small is not None:
+        ok, why = _ig_new_pick(base, first, w, h)
+    big = _full_views(_ig_wait_views(h)) if ok else None
+    if not ok or small is None or big is None or big < small:
+        IG_PICKED["why"] = why or "числа за два соседних периода не прочлись"
+        return None
+    IG_PICKED["span"] = (first, first)
+    IG_PICKED["day_views"] = _fmt_views(big - small)
+    return (f"за {first:%d.%m}: {_fmt_views(big)} за {_span(base, first)} минус "
+            f"{_fmt_views(small)} за {_span(base, first - dt.timedelta(days=1))} "
+            "(один день Instagram здесь не выбирает)")
+
+
 def _ig_period(days, w, h):
     """На «Статистике» Instagram выбрать период. Пояснение к снимку или None —
     не вышло. Без days — вернуть обычные 30 дней (выбор Instagram помнит)."""
     nodes = ui.dump(retries=2, tolerant=True)
+    chip = _ig_new_chip(nodes, w, h)
+    if chip is not None:
+        return _ig_new_period(days, chip, w, h)
     drop = next((n for n in nodes or [] if IG_DROP.search(_label(n))
                  and h * 0.1 < n.bounds[1] < h * 0.35 and n.bounds[0] > w * 0.25), None)
     if drop is None:
@@ -3968,6 +4209,11 @@ def _shot_instagram(folder, w, h, days=None):
             when = (f"{IG_PICKED.get('shown') or 'обычный период'}, а не {period_word(days)}"
                     + (f": {why}" if why else ""))
         views = _ig_views(ui.dump(retries=2, tolerant=True), h) or views
+        if IG_PICKED.get("day_views"):
+            # Один день на новом экране — разность двух периодов (см.
+            # `_ig_new_period`); на экране — число за три дня, не за день.
+            views = IG_PICKED["day_views"]
+            _note(folder, "instagram_how", "день — разность двух периодов: Instagram один день не выбирает")
         _views_note(folder, "instagram", views, when)
         if not views:
             _note(folder, "instagram", (_notes_in(folder).get("instagram") or "статистика")
@@ -4136,6 +4382,57 @@ def _fb_point(tree):
 # Свой день (2026-12-07): период панели, в который он входит (7, 28 или 90
 # дней), и палец по графику к нему — как в YouTube Studio (`_walk_chart`).
 FB_DAY_SPANS = (7, 28, 90)
+# Пункт списка периодов: «Last 30 days, Nov 8 - Dec 7». Числа дней в коде не
+# зашиты (08.12: Facebook сменил «28 дней» на «30 дней», и неделя во вторник
+# не нашла своего пункта — в отчёт ушло «нет»): берётся наименьший пункт,
+# чьи даты покрывают нужные дни.
+FB_OPTION = re.compile(r"^(?:last|последние|últimos)\s+(\d+)\s+(?:days?|дн\w*|días?)\s*,"
+                       r"\s*(.+?)\s*[-–]\s*(.+?)\s*$", re.I)
+FB_SEL = {"days": None, "last": None}       # что выбрано на панели сейчас
+
+
+def _fb_options(nodes):
+    """Пункты открытого списка периодов: [(узел, дней, первый, последний)]."""
+    out = []
+    for n in nodes or []:
+        m = FB_OPTION.match((n.desc or "").strip()) if n.clickable else None
+        if m:
+            first, last = _day_of(m.group(2)), _day_of(m.group(3))
+            if first and last:
+                out.append((n, int(m.group(1)), first, last))
+    return out
+
+
+def _fb_choose_range(rng, cover):
+    """Открыть список периодов и выбрать наименьший, что покрывает дни cover
+    (первый, последний). (подпись выбранного, "") или ("", почему нет)."""
+    ui.tap_node(rng)
+    human.pause(1.5, 2)
+    opts = _fb_options(ui.dump(retries=2, tolerant=True))
+    good = [o for o in opts if o[2] <= cover[0] and o[3] >= cover[1]]
+    if not good:
+        device.back()                                  # список закрыть, ничего не выбрав
+        human.pause(1, 1.5)
+        if not opts:
+            return "", "список периодов Facebook не открылся"
+        newest = max(o[3] for o in opts)
+        if newest < cover[1]:
+            # Список устарел (живьём 12.11: «Last 7 days, Oct 30 - Nov 5»
+            # при вчерашнем 11.11) — его пункты показали бы старый график.
+            return "", f"список периодов Facebook устарел: кончается {newest:%d.%m}"
+        seen = ", ".join(f"{o[1]} дн. {o[2]:%d.%m}–{o[3]:%d.%m}" for o in opts)
+        return "", f"ни один период Facebook не захватывает {_span(*cover)} (есть: {seen})"
+    node, days, first, last = min(good, key=lambda o: o[1])
+    ui.tap_node(node)
+    human.pause(4, 5)
+    # Facebook 589 (07.12) после выбора шторку «Date ranges» не закрывает:
+    # график под ней, касания по «графику» шли в шторку. Список ещё на
+    # экране — закрыть.
+    if _fb_options(ui.dump(retries=2, tolerant=True)):
+        device.back()
+        human.pause(1.5, 2)
+    FB_SEL.update(days=days, last=last)
+    return node.desc.strip(), ""
 
 
 def _fb_span_for(oldest):
@@ -4156,7 +4453,7 @@ def _fb_chart_ctx(oldest, w, h):
             human.pause(1.5, 2)
     if box is None:
         return None
-    span = _fb_span_for(oldest)
+    span = FB_SEL.get("days") or _fb_span_for(oldest)
     inset = max(30, (box[2] - box[0]) // 30)           # последняя точка — на шаг внутрь (`_fb_last_day`)
     first, last = box[0] + inset, box[2] - inset
     pitch = (last - first) / max(span - 1, 1)
@@ -4180,8 +4477,10 @@ def _fb_chart_ctx(oldest, w, h):
 
 
 def _fb_x_of(day, last, pitch):
-    """Где на графике день по расчёту: последняя точка — вчера."""
-    return last - int(round(((dt.date.today() - dt.timedelta(days=1)) - day).days * pitch))
+    """Где на графике день по расчёту: последняя точка — последний день
+    выбранного периода (вчера, если он не известен)."""
+    end = FB_SEL.get("last") or dt.date.today() - dt.timedelta(days=1)
+    return last - int(round((end - day).days * pitch))
 
 
 def _fb_pick_day(day, w, h):
@@ -4298,7 +4597,14 @@ def _fb_dashboard(folder, w, h, days):
     want = {2: 7, ALL_TIME: 90}.get(days) or (
         _fb_span_for(asked[0]) if asked else _fb_span_for(day) if day else None)
     picked, stale = "", ""
-    if rng is not None and want:
+    FB_SEL.update(days=None, last=None)
+    cover = asked or ((day, day) if day else None)
+    if cover is not None:
+        if rng is not None:
+            picked, stale = _fb_choose_range(rng, cover)
+        else:
+            stale = "кнопки выбора периода на панели нет"
+    elif rng is not None and want:
         ui.tap_node(rng)
         human.pause(1.5, 2)
         opt = next((n for n in ui.dump(retries=2, tolerant=True) or []
@@ -4403,11 +4709,228 @@ def _fb_dashboard(folder, w, h, days):
     return path
 
 
+# --------------------------------------------------- Meta Business Suite
+#
+# 2026-12-08: «весь сбор статы с фейсбука — через Meta Business Suite, там
+# есть кастомные диапазоны». Снято живьём (второй телефон, Страница «Tras el
+# velo»): More → Insights; вверху справа — безымянная кнопка дат, левее
+# переключателя аккаунта. В списке — «Yesterday, Dec 7, 2026», «Last month,
+# Nov 1 - Nov 30, 2026», … и «Custom, <даты>» — календарь с «Previous/Next»,
+# заголовком «Nov 2026», днями-кнопками, «Start date / End date» и «Confirm».
+# Число — карточка «Views, 76.7K, 3.8M%»: только округлённое, его
+# раскрываем нулями (76.7K -> 76.700) — так и решили.
+
+MBS_PACKAGE = "com.facebook.pages.app"
+MBS_MORE = ["More", "Ещё", "Más"]
+MBS_INSIGHTS = ["Insights", "Статистика", "Estadísticas"]
+MBS_CUSTOM = re.compile(r"^(custom|свой|personalizado)\b", re.I)
+MBS_PRESET = re.compile(r"^(.+?),\s*(.+?)\s*$")
+MBS_CONFIRM = ["Confirm", "Подтвердить", "Confirmar"]
+MBS_MONTH = re.compile(r"^([A-Za-zА-Яа-яéñ.]{3,})$")
+MBS = {"why": ""}
+
+
+def _mbs_range_of(text):
+    """«Nov 1 - Nov 30, 2026» / «Dec 7, 2026» -> (первый, последний) или None."""
+    text = re.sub(r",?\s*20\d\d\b", "", text or "").strip()
+    parts = re.split(r"\s*[-–]\s*", text, maxsplit=1)
+    first, last = _day_of(parts[0]), _day_of(parts[-1])
+    return (first, last) if first and last else None
+
+
+def _mbs_wait(test, wait=15):
+    end = time.monotonic() + wait
+    nodes = []
+    while time.monotonic() < end:
+        nodes = ui.dump(retries=2, tolerant=True) or []
+        hit = next((n for n in nodes if _sized(n) and test(n)), None)
+        if hit is not None:
+            return hit, nodes
+        human.pause(1, 1.5)
+    return None, nodes
+
+
+def _mbs_insights(w, h):
+    """Открыть Meta Business Suite на «Insights». True — открыто."""
+    device.stop_app(MBS_PACKAGE)
+    human.pause(1, 1.5)
+    device.open_app(MBS_PACKAGE)
+    if not device.wait_for_app(MBS_PACKAGE, timeout=25):
+        MBS["why"] = "Meta Business Suite не открылся"
+        return False
+    more, _ = _mbs_wait(lambda n: n.clickable and _label(n) in MBS_MORE and n.bounds[1] > h * 0.85, 20)
+    if more is None:
+        MBS["why"] = "в Meta Business Suite нет вкладки «More» (не вошли в аккаунт?)"
+        return False
+    ui.tap_node(more)
+    item, nodes = _mbs_wait(lambda n: _label(n) in MBS_INSIGHTS, 10)
+    if item is None:
+        MBS["why"] = "в меню Meta Business Suite нет «Insights»"
+        return False
+    ui.tap_node(_clickable_at(nodes, item))
+    card, _ = _mbs_wait(lambda n: n.clickable and _label(n).split(",")[0].strip() in IG_VIEWS, 15)
+    if card is None:
+        MBS["why"] = "в «Insights» Meta Business Suite нет карточки «Views»"
+        return False
+    return True
+
+
+def _mbs_date_button(nodes, w, h):
+    """Безымянная кнопка дат вверху справа (левее переключателя аккаунта)."""
+    top = sorted((n for n in nodes if n.clickable and not _label(n) and _sized(n)
+                  and n.bounds[3] < h * 0.13 and n.bounds[0] > w * 0.5), key=lambda n: n.bounds[0])
+    return top[0] if top else None
+
+
+def _mbs_open_presets(w, h):
+    nodes = ui.dump(retries=2, tolerant=True) or []
+    button = _mbs_date_button(nodes, w, h)
+    if button is None:
+        return []
+    ui.tap_node(button)
+    _, nodes = _mbs_wait(lambda n: n.clickable and MBS_CUSTOM.match(_label(n)), 8)
+    return nodes
+
+
+def _mbs_presets(nodes):
+    """[(узел, имя, первый, последний)] открытого списка дат."""
+    out = []
+    for n in nodes:
+        m = MBS_PRESET.match(_label(n)) if n.clickable else None
+        if m:
+            span = _mbs_range_of(m.group(2))
+            if span:
+                out.append((n, m.group(1).strip(), span[0], span[1]))
+    return out
+
+
+def _mbs_custom(first, last, w, h, nodes):
+    """Календарь «Custom»: выбрать first..last и «Confirm». True — выбрано."""
+    custom = next((n for n in nodes if n.clickable and MBS_CUSTOM.match(_label(n))), None)
+    if custom is None:
+        return False
+    ui.tap_node(custom)
+    human.pause(1.5, 2)
+
+    def show(month):
+        # Листаем календарь к месяцу: заголовок «Nov» + «2026».
+        for _ in range(14):
+            nodes = ui.dump(retries=2, tolerant=True) or []
+            head = [n for n in nodes if MBS_MONTH.match((n.text or "").strip()) and _day_of(f"{n.text} 1")
+                    and n.bounds[1] < h * 0.5 and not n.clickable]
+            year = next((int(n.text) for n in nodes if re.fullmatch(r"20\d\d", (n.text or "").strip())
+                         and head and abs(n.bounds[1] - head[-1].bounds[1]) < 20), None)
+            if not head or year is None:
+                return None
+            shown = _day_of(f"{head[-1].text.strip()} 1").replace(year=year)
+            if (shown.year, shown.month) == (month.year, month.month):
+                return nodes
+            arrow = ["Previous", "Назад", "Anterior"] if (shown.year, shown.month) > (month.year, month.month) \
+                else ["Next", "Далее", "Siguiente"]
+            go = next((n for n in nodes if n.clickable and _label(n) in arrow), None)
+            if go is None:
+                return None
+            ui.tap_node(go)
+            human.pause(0.8, 1.2)
+        return None
+
+    for day in ((first, last) if first != last else (first, first)):
+        nodes = show(day)
+        cell = next((n for n in nodes or [] if n.clickable and _label(n) == str(day.day)
+                     and n.bounds[1] > h * 0.4), None)
+        if cell is None:
+            return False
+        ui.tap_node(cell)
+        human.pause(0.8, 1.2)
+    nodes = ui.dump(retries=2, tolerant=True) or []
+    confirm = next((n for n in nodes if n.clickable and _label(n) in MBS_CONFIRM), None)
+    if confirm is None:
+        return False
+    ui.tap_node(confirm)
+    human.pause(2.5, 3.5)
+    return True
+
+
+def _mbs_views(h):
+    """Число карточки «Views» на «Insights»: «76.7K» или ""."""
+    for n in ui.dump(retries=2, tolerant=True) or []:
+        parts = [p.strip() for p in re.split(r",\s+", _label(n))]
+        if n.clickable and len(parts) >= 2 and parts[0] in IG_VIEWS and NUMBER.match(parts[1]):
+            return parts[1]
+    return ""
+
+
+def _mbs_period(first, last, w, h):
+    """Выбрать на «Insights» период first..last: готовый пункт с теми же
+    датами, иначе «Custom». Потом список открывается ещё раз — проверить,
+    что выбрано именно это. (True, "") или (False, почему)."""
+    nodes = _mbs_open_presets(w, h)
+    presets = _mbs_presets(nodes)
+    if not presets:
+        return False, "список дат Meta Business Suite не открылся"
+    same = next((p for p in presets if (p[2], p[3]) == (first, last) and not MBS_CUSTOM.match(p[1])), None)
+    if same is not None:
+        ui.tap_node(same[0])
+        human.pause(2.5, 3.5)
+        return True, ""
+    if not _mbs_custom(first, last, w, h, nodes):
+        device.back()
+        return False, f"в календаре «Custom» не выбрал {_span(first, last)}"
+    # Проверка: «Custom, <даты>» в списке — то, что теперь выбрано.
+    check = _mbs_presets(_mbs_open_presets(w, h))
+    got = next(((p[2], p[3]) for p in check if MBS_CUSTOM.match(p[1])), None)
+    device.back()
+    human.pause(1, 1.5)
+    if got != (first, last):
+        return False, (f"в «Custom» встало {_span(*got)}, а не {_span(first, last)}" if got
+                       else "не прочёл, какие даты встали в «Custom»")
+    return True, ""
+
+
+def _shot_facebook_mbs(folder, w, h, first, last):
+    """Facebook за first..last через Meta Business Suite. Снимок или None
+    (причина — в MBS["why"])."""
+    MBS["why"] = ""
+    if not _mbs_insights(w, h):
+        return None
+    ok, why = _mbs_period(first, last, w, h)
+    if not ok:
+        MBS["why"] = why
+        return None
+    views = ""
+    for _ in range(3):                               # число приходит после смены периода
+        views = _mbs_views(h)
+        if views:
+            break
+        human.pause(1.5, 2)
+    path = _snap(folder, "facebook", package=MBS_PACKAGE)
+    if not views:
+        MBS["why"] = "в карточке «Views» нет числа"
+        return path
+    full = _full_views(views)
+    _views_note(folder, "facebook", _fmt_views(full) if full is not None else views, _span(first, last))
+    _note(folder, "facebook_source", "")
+    _note(folder, "facebook_how", f"Meta Business Suite: «{views}» — Meta округляет")
+    _note(folder, "facebook", f"Meta Business Suite · Insights — за {_span(first, last)}: {views}")
+    device.stop_app(MBS_PACKAGE)
+    return path
+
+
 def _shot_facebook(folder, w, h, days=None, videos=None):
     """Снимок статистики Facebook и просмотры за период. Начало — свой профиль
     на вкладке Reels (_read_profile). Есть профессиональная панель — её
     «Analytics»; нет — «Post details» свежего рилса, а число за период —
     по своим снимкам."""
+    if (days == 1 or days in ("week", "month") or custom_day(days)) and _installed(MBS_PACKAGE):
+        first, last = report_span(days if days != 1 else "day")
+        path = _shot_facebook_mbs(folder, w, h, first, last)
+        if path and _notes_in(folder).get("facebook_views"):
+            return path
+        _note(folder, "facebook_fallback", "Meta Business Suite: " + (MBS["why"] or "не вышло")
+              + " — снял через профиль Facebook")
+        device.stop_app(MBS_PACKAGE)
+        device.open_app(FB_PACKAGE)                  # обратно к своему профилю — как было
+        human.pause(4, 5)
     views, when = _fb_period(videos, days)
     _views_note(folder, "facebook", views, when)
     _note(folder, "facebook_source", ("оценка прироста по снимкам рилсов, не итог аналитики"
