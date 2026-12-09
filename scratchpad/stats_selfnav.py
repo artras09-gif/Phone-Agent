@@ -212,8 +212,15 @@ failed = statnav.load_routes().get("reels", {}).get("failed", {})
 say(got is None and failed.get("ver") == "401.0", f"неудача запомнена ({failed})")
 asked.update(nav=0)
 got, log = run(ver="401.0")
+# 08.12: одна неудача (разовый сбой) не закрывает поиск на неделю — второй раз ищем.
+say(asked["nav"] > 0 and not any("не ищу до обновления" in line for line in log),
+    "после одной неудачи модель ищет ещё раз")
+failed = statnav.load_routes().get("reels", {}).get("failed", {})
+say(failed.get("count") == 2, f"вторая неудача подряд посчитана ({failed})")
+asked.update(nav=0)
+got, log = run(ver="401.0")
 say(asked["nav"] == 0 and any("не ищу до обновления" in line for line in log),
-    "на той же версии модель не зовём")
+    "после двух неудач на той же версии модель не зовём")
 asked.update(nav=0)
 build(panel_label="Insights hub")
 got, log = run(ver="402.0")

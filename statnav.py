@@ -61,6 +61,10 @@ GOALS = {
                              "Analytics: выбор периода и число просмотров (Views)"),
     "threads": ("Threads", "статистика профиля (Insights): выбор периода (7 / 14 / 30 дней) "
                            "и число просмотров (Views)"),
+    # Facebook через Meta Business Suite (08.12): «More» (Ещё) внизу → «Insights».
+    "mbs": ("Meta Business Suite", "раздел «Insights» (Статистика): обычно вкладка «More» (Ещё) "
+                                   "внизу справа → «Insights». Цель — экран с карточкой «Views» "
+                                   "(Просмотры) и выбором дат вверху"),
 }
 
 # Чем экран похож на статистику, но ею не является — для строгой проверки
@@ -74,6 +78,7 @@ NOT_STATS = {
     "reels": "Профиль и «Ваша панель» (профессиональная панель) — НЕ экран статистики.",
     "facebook": "Профиль и лента — НЕ экран статистики.",
     "threads": "Профиль — НЕ экран статистики.",
+    "mbs": "Главная (Home) с профилем Страницы и постами — НЕ экран статистики.",
 }
 
 # Сверх запретов `escape.NEVER`: в статистике модели нечего делать в
@@ -129,6 +134,7 @@ LOOK_ASK = """Снимок экрана телефона, приложение {
 LAST = {"why": ""}
 
 FAIL_DAYS = 7         # не нашла — столько дней не искать на той же версии
+FAIL_TIMES = 2        # …но только после стольких неудач подряд
 
 NUMBER = re.compile(r"^[\d\s.,  ]+[KkMmКкМм]?$|^[\d\s.,  ]*\d\s*(тыс|млн)\.?$")
 
@@ -499,8 +505,11 @@ def find_stats(net, package, snap, start, ver="", log=None):
     # Модель уже искала на этой версии приложения и не нашла — не бродить
     # по нему каждый день: у сети может просто не быть статистики (личный
     # аккаунт без панели). Новая версия или неделя прошла — пробуем снова.
+    # Одна неудача — не повод: 08.12 на Русораме разовый сбой днём закрыл
+    # поиск на неделю, и Instagram за неделю был «нет». Не ищем после двух
+    # неудач подряд на той же версии.
     failed = route.get("failed") or {}
-    if failed.get("ver") == ver and failed.get("on", "") >= \
+    if failed.get("ver") == ver and failed.get("count", 1) >= FAIL_TIMES and failed.get("on", "") >= \
             (dt.date.today() - dt.timedelta(days=FAIL_DAYS)).isoformat():
         LAST["why"] = (f"{failed['on']} модель уже не нашла её на этой версии приложения "
                        f"({failed.get('why', '')}) — снова поищу после обновления")
@@ -511,7 +520,9 @@ def find_stats(net, package, snap, start, ver="", log=None):
     def give_up(why):
         LAST["why"] = why
         _say(log, f"  [путь] {app}: {why}")
-        route["failed"] = {"ver": ver, "on": dt.date.today().isoformat(), "why": why}
+        was = route.get("failed") or {}
+        count = was.get("count", 1) + 1 if was.get("ver") == ver else 1
+        route["failed"] = {"ver": ver, "on": dt.date.today().isoformat(), "why": why, "count": count}
         routes[net] = route
         _save_routes(routes)
         return None
@@ -557,13 +568,21 @@ DAY_GOAL = ("на ЭТОМ экране статистики выбрать пе
             "(«Вчера» / Yesterday, или этот день в календаре: «Другое» / Custom → "
             "день → «Применить»). Цель достигнута, когда вверху показан только этот день")
 
+# Неделя, месяц, свой диапазон (08.12: «должно работать на всех телефонах и само
+# себя чинить»). Жёсткий выбор дат сломался — модель выбирает диапазон сама.
+RANGE_GOAL = ("на ЭТОМ экране статистики выбрать период ровно с {first} по {last} включительно "
+              "(готовый пункт с этими датами, например «Last month» / «Прошлый месяц», или "
+              "свой диапазон: «Другое» / Custom → первый день → последний день → «Применить» / "
+              "Confirm / Update). Цель достигнута, когда на экране показан именно этот период")
 
-def pick_day(net, package, snap, accept, day, ver="", log=None, remember=True):
+
+def pick_day(net, package, snap, accept, day, ver="", log=None, remember=True, goal=None):
     """Выбрать на открытой статистике один день. accept(период) -> True,
     если подпись периода — нужный день. {"path", "period", "views", "how"}
     или None (тогда остаётся то, что было). remember=False — свой день
     («/stats 05.12.2026»): запомненный путь ведёт ко вчера, его не
-    повторяем и найденным не затираем."""
+    повторяем и найденным не затираем. goal — своя цель (диапазон:
+    RANGE_GOAL), тогда day — его подпись для журнала."""
     if not (config.STATS_SELF_NAV and vision.available()[0]):
         return None
     app = GOALS[net][0]
@@ -592,7 +611,7 @@ def pick_day(net, package, snap, accept, day, ver="", log=None, remember=True):
             return got
     _say(log, f"  [путь] {app}: на статистике не тот период — модель выбирает {day}")
     steps, why = explore(net, package, w, h, log, max_steps=8, keep=gold,
-                         goal=DAY_GOAL.format(day=day))
+                         goal=goal or DAY_GOAL.format(day=day))
     if steps is None:
         _say(log, f"  [путь] {app}: день выбрать не вышло ({why or 'модель не дошла'})")
         return None

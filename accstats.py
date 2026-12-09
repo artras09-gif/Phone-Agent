@@ -770,11 +770,18 @@ def _restart_for(net, cfg, allowed=()):
         return False
 
 
+def _any_range(period):
+    """Даты периода с экрана в любом виде: «18 нояб – 24 нояб», «Nov 30 - Dec 6,
+    2026», «Nov 30, 2026 - Dec 6, 2026» -> (первый, последний) или None."""
+    text = str(period or "")
+    return _range_of(text) or _mbs_range_of(text)
+
+
 def _period_when(period):
     """Период с экрана — в «18.11» / «12.11–18.11»; не дата — как написан."""
     if str(period or "").strip().lower().rstrip(".") in YESTERDAY_WORDS:
         return f"{dt.date.today() - dt.timedelta(days=1):%d.%m}"
-    shown = _range_of(period or "")
+    shown = _any_range(period)
     return _span(*shown) if shown else (period or "")
 
 
@@ -811,15 +818,22 @@ def _self_nav(net, cfg, folder, log=None, days=None):
                                           + (statnav.LAST.get("why") or "причина в журнале"))
         return None
     day = custom_day(days)
+    span = report_span(days) if days in ("week", "month") else None
     accept = _day_accept if days == 1 else \
-        (lambda period: _range_of(period) == (day, day)) if day else None
+        (lambda period: _range_of(period) == (day, day)) if day else \
+        (lambda period: _any_range(period) == span) if span else None
     if accept is not None and not accept(got["period"]):
         # Дошла, но период по умолчанию (7 дней) — выбрать нужный день там же.
+        # Неделя и месяц — так же, диапазоном (08.12: модель принесла «28 days»
+        # вместо прошлой недели, и в таблице было «нет»).
         yesterday = dt.date.today() - dt.timedelta(days=1)
         better = statnav.pick_day(
             net, package, snap=lambda: _snap(folder, name + "_day", package),
-            accept=accept, day=f"{day:%d.%m.%Y}" if day else f"вчера, {yesterday:%d.%m}",
-            ver=_notes_in(folder).get(name + "_ver", ""), log=log, remember=day is None)
+            accept=accept, day=_span(*span) if span else
+            (f"{day:%d.%m.%Y}" if day else f"вчера, {yesterday:%d.%m}"),
+            ver=_notes_in(folder).get(name + "_ver", ""), log=log, remember=day is None and not span,
+            goal=statnav.RANGE_GOAL.format(first=f"{span[0]:%d.%m.%Y}", last=f"{span[1]:%d.%m.%Y}")
+            if span else None)
         if better:
             try:
                 os.remove(got["path"])
@@ -876,7 +890,7 @@ def collect(net, log=None, shots=False, days=None, folder=None, tiles=True):
                     except (adb.AdbError, RuntimeError, OSError) as e:
                         result["tiles"] = []
                         say(f"  {TITLES[net]}: плитки снять не вышло — {str(e)[:80]}")
-                result["shot"] = _shot_facebook(folder, w, h, days, result["videos"]) \
+                result["shot"] = _shot_facebook(folder, w, h, days, result["videos"], log) \
                     if net == "facebook" else SHOTS[net](folder, w, h, days)
             except (adb.AdbError, RuntimeError, OSError) as e:
                 result["shot"] = None
@@ -887,7 +901,29 @@ def collect(net, log=None, shots=False, days=None, folder=None, tiles=True):
                 result["shot"] = None
                 say(f"  {TITLES[net]}: снимок статистики не вышел — сбой {type(e).__name__}: {str(e)[:80]}")
             if not abort.requested() and _route_broke(net, folder, result.get("shot")):
+                # Сначала тот же маршрут ещё раз, с перезапуска: 08.12 на Русораме
+                # Instagram в общем прогоне не дошёл, а отдельно — дошёл (1.576);
+                # модель же принесла «30 days» вместо недели.
+                first = _notes_in(folder).get(SHOT_FILES[net] + "_fallback") \
+                    or _notes_in(folder).get(SHOT_FILES[net]) or "маршрут не дошёл до статистики"
+                say(f"  {TITLES[net]}: маршрут не дошёл ({first}) — пробую ещё раз")
+                if _restart_for(net, cfg, _stat_accounts().get(net, [])):
+                    for key in ("_fallback", "_how", "_navfail", "_views", "_when", "_miss"):
+                        _note(folder, SHOT_FILES[net] + key, "")
+                    try:
+                        w, h = adb.screen_size()
+                        again = _shot_facebook(folder, w, h, days, result["videos"], log) \
+                            if net == "facebook" else SHOTS[net](folder, w, h, days)
+                        result["shot"] = again or result.get("shot")
+                    except (adb.AdbError, RuntimeError, OSError):
+                        pass
+            if not abort.requested() and _route_broke(net, folder, result.get("shot")):
+                broke = _notes_in(folder).get(SHOT_FILES[net] + "_fallback") \
+                    or _notes_in(folder).get(SHOT_FILES[net]) or ""
                 got = _self_nav(net, cfg, folder, log, days)
+                if got and broke:
+                    _note(folder, SHOT_FILES[net] + "_how",
+                          _notes_in(folder).get(SHOT_FILES[net] + "_how", "") + f" (маршрут: {broke})")
                 if got:
                     result["shot"] = got
             _remember_stat_account(net, folder)
@@ -1537,6 +1573,10 @@ def numbers_table(folder, head, nets=None):
     notes += [f"⚠ {TITLES[net]}: {said[SHOT_FILES[net] + '_navfail']}"
               for net in NET_ORDER if (nets is None or net in nets)
               and said.get(SHOT_FILES[net] + "_navfail")]
+    if (nets is None or "facebook" in nets) and said.get("facebook_mbs"):
+        notes.append(f"⚠ Facebook: {said['facebook_mbs']}")
+    if (nets is None or "facebook" in nets) and said.get("facebook_mbsnav"):
+        notes.append(f"ℹ Facebook: {said['facebook_mbsnav']}")
     if notes:
         out.append("\n".join(html.escape(n) for n in notes))
     return "\n".join(out)
@@ -3181,22 +3221,88 @@ YT_TRIES = 7
 WALK = {"why": ""}          # почему `_walk_chart` не дошёл до дня — для отчёта
 
 
-def _walk_chart(day, x, pitch, lo, hi, read, tries=YT_TRIES):
+def _walk_chart(day, x, pitch, lo, hi, read, tries=YT_TRIES, sparse=None, seen=None):
     """Палец по графику к дню `day`. read(x) — касание (или удержание) в x и
     подсказка: (дата, …) или None. Ответ read за `day` или None — подсказка
     так и не встала на него. pitch — шаг дня в px по расчёту; уточняется по
-    двум прочитанным подсказкам."""
+    двум прочитанным подсказкам.
+
+    sparse — график, где точки только у дней с просмотрами (Threads, живьём
+    08.12 на Русораме: за 14 дней семь точек — 24, 26, 27, 28.11, 30.11,
+    02.12, 04.12; 01.12 на графике нет вовсе). Тогда день, которого нет
+    между двумя соседними точками, — ноль: (day, "0", None). Что «нет»,
+    проверяется пальцем: соседние дни слева и справа сходятся на 3 px.
+    sparse = {"first": первый день окна графика, "last": последний день,
+    который точно уже посчитан} — дни у краёв в этих пределах тоже ноль.
+    seen — {x: подсказка} уже прочитанного (общий на всю сумму недели)."""
     was = None                                         # (x, дата) прошлого касания
     WALK["why"] = ""
+    WALK["zero"] = False
+    seen = {} if seen is None else seen
+    below = above = None                               # ближайшие (x, дата) слева и справа от дня
+    if sparse is not None:
+        tries += 12                                    # делим промежуток пополам
+        for sx, sgot in seen.items():
+            if sgot is None or sgot[0] is None:
+                continue
+            if sgot[0] == day:
+                WALK["x"], WALK["pitch"] = sx, pitch
+                return sgot
+            if sgot[0] < day and (below is None or sx > below[0]):
+                below = (sx, sgot[0])
+            if sgot[0] > day and (above is None or sx < above[0]):
+                above = (sx, sgot[0])
+        if below is not None and above is not None:
+            x = (below[0] + above[0]) // 2
+
+    def zero(at):
+        WALK["x"], WALK["pitch"], WALK["zero"] = at, pitch, True
+        return day, "0", None
+
     for _ in range(tries):
         x = int(min(max(x, lo), hi))
-        got = read(x)
+        if sparse is not None and below is not None and above is not None and above[0] - below[0] <= 3:
+            return zero((below[0] + above[0]) // 2)
+        if sparse is not None:
+            # Повторно в ту же точку не жмём: прочитанное — из памяти суммы.
+            got = seen[x] if x in seen else read(x)
+            if got is not None and got[0] is not None:
+                seen[x] = got                          # «не прочлось» не запоминаем — читать снова
+        else:
+            got = read(x)                              # плотный график — как раньше
+        if sparse is not None and got is not None and got[0] is not None and got[0] != day:
+            if got[0] < day and (below is None or x > below[0]):
+                below = (x, got[0])
+            if got[0] > day and (above is None or x < above[0]):
+                above = (x, got[0])
+            if x <= lo + 2 and got[0] > day and day >= sparse["first"]:
+                return zero(x)                         # до первой точки — просмотров не было
+            if x >= hi - 2 and got[0] < day and (day <= sparse["last"] or got[0] < sparse["last"]):
+                # После последней точки — тоже. Вчера — только если последняя
+                # точка два дня назад и раньше: столько Threads не досчитывает.
+                return zero(x)
+            if below is not None and above is not None:
+                if above[0] - below[0] <= 3:
+                    return zero((below[0] + above[0]) // 2)
+                was = (x, got[0])
+                x = (below[0] + above[0]) // 2
+                continue
         if got is None or got[0] is None:
             # Подсказки нет. Касание по той же точке прячет подсказку — рядом,
             # на пиксель. А первое касание мимо (07.12: расчёт для 10.11 ушёл
             # левее графика, и 7 попыток по пикселю так и не вернулись на
             # него) — на день внутрь графика.
-            if was is not None and x == was[0]:
+            if sparse is not None and below is not None and above is not None and below[0] < x < above[0]:
+                # Внутри вилки модель подсказку не прочла (08.12: «03.12: подсказка
+                # не встала») — рядом, на пиксель, а не на день в сторону.
+                x += 1 if x + 1 < above[0] else -1
+            elif sparse is not None and lo + 2 < x < hi - 2:
+                x += 1                                 # мимо подсказки — соседний пиксель
+            elif sparse is not None and x >= hi - 2 and (below is None or below[0] < x - 3):
+                # У правого края пусто — край графика левее, чем думали.
+                hi = x - 4
+                x = hi
+            elif was is not None and x == was[0]:
                 x -= 1
             else:
                 x += int(max(pitch, 2)) if x - lo < hi - x else -int(max(pitch, 2))
@@ -3252,7 +3358,7 @@ def _fmt_views(n):
     return f"{int(n):,}".replace(",", ".")
 
 
-def _chart_sum(first, last, start, pitch, lo, hi, read, x_of=None):
+def _chart_sum(first, last, start, pitch, lo, hi, read, x_of=None, sparse=None):
     """Сумма дневных чисел графика с `first` по `last` включительно — палец
     по подсказкам день за днём (`_walk_chart`). (сумма, "") или (None, почему).
 
@@ -3260,13 +3366,18 @@ def _chart_sum(first, last, start, pitch, lo, hi, read, x_of=None):
     (YouTube, Facebook, Threads): их итог захватывает текущую неделю или
     чужой месяц, а у Facebook ещё и сокращён («1.1M»). Сумма подсказок —
     ровно нужные дни и полными числами (2026-12-07). x_of(day) — где на
-    графике день по расчёту; нет — от правого края (вчера) с шагом pitch."""
+    графике день по расчёту; нет — от правого края (вчера) с шагом pitch.
+    sparse — график с точками только у дней с просмотрами (`_walk_chart`)."""
     total, x, day = 0, start, first
+    seen = {}                                  # прочитанное пальцем — на все дни сразу
+    zeros = []
     while day <= last:
         if abort.requested():
             return None, "остановлено"
         guess = x_of(day) if x_of else x
-        got = _walk_chart(day, guess, pitch, lo, hi, read)
+        got = _walk_chart(day, guess, pitch, lo, hi, read, sparse=sparse, seen=seen)
+        if got is not None and WALK.get("zero"):
+            zeros.append(f"{day:%d.%m}")
         if got is None:
             return None, f"{day:%d.%m}: " + (WALK["why"] or "подсказка не встала на этот день")
         value = _full_views(got[1])
@@ -3276,6 +3387,7 @@ def _chart_sum(first, last, start, pitch, lo, hi, read, x_of=None):
         pitch = WALK.get("pitch") or pitch
         x = WALK["x"] + pitch                    # следующий день — правее на шаг
         day += dt.timedelta(days=1)
+    WALK["zeros"] = zeros
     return total, ""
 
 
@@ -4163,8 +4275,14 @@ def _shot_instagram(folder, w, h, days=None):
             device.back()
             human.pause(1.2, 1.6)
             nodes = ui.dump(retries=2, tolerant=True)
-        views = next((n for n in nodes if (n.text or n.desc).strip() in IG_VIEWS
-                      and h * 0.15 < n.bounds[1] < h * 0.6), None)
+        def views_row(n):
+            return (n.text or n.desc).strip() in IG_VIEWS and h * 0.15 < n.bounds[1] < h * 0.6
+
+        views = next((n for n in nodes or [] if views_row(n)), None)
+        if views is None:
+            # Строки «Insights» панели приходят с сервера — 08.12 на Русораме
+            # через 5 с их ещё не было («статистика не открылась»). Ждём.
+            views, nodes = _mbs_wait(views_row, 15)
         if views is not None:
             ui.tap_node(views)
             human.pause(6, 7)
@@ -4750,29 +4868,88 @@ def _mbs_wait(test, wait=15):
     return None, nodes
 
 
-def _mbs_insights(w, h):
-    """Открыть Meta Business Suite на «Insights». True — открыто."""
+def _mbs_open():
+    """Meta Business Suite с нуля. True — открылся."""
     device.stop_app(MBS_PACKAGE)
     human.pause(1, 1.5)
     device.open_app(MBS_PACKAGE)
-    if not device.wait_for_app(MBS_PACKAGE, timeout=25):
-        MBS["why"] = "Meta Business Suite не открылся"
-        return False
-    more, _ = _mbs_wait(lambda n: n.clickable and _label(n) in MBS_MORE and n.bounds[1] > h * 0.85, 20)
+    return device.wait_for_app(MBS_PACKAGE, timeout=25)
+
+
+def _mbs_card(wait=15):
+    card, _ = _mbs_wait(lambda n: n.clickable and _label(n).split(",")[0].strip() in IG_VIEWS, wait)
+    return card
+
+
+def _mbs_seen(nodes, limit=6):
+    """Что было на экране, когда не вышло, — для отчёта: «Home, Not now, …»."""
+    labels = []
+    for n in nodes or []:
+        label = _label(n).replace("\n", " ")[:30]
+        if label and label not in labels:
+            labels.append(label)
+    return ", ".join(labels[:limit])
+
+
+def _mbs_route(w, h):
+    """Жёсткий путь: «More» внизу → «Insights» → карточка «Views». "" — дошли,
+    иначе почему."""
+    test = lambda n: n.clickable and _label(n) in MBS_MORE and n.bounds[1] > h * 0.85
+    more, nodes = _mbs_wait(test, 20)
     if more is None:
-        MBS["why"] = "в Meta Business Suite нет вкладки «More» (не вошли в аккаунт?)"
-        return False
+        # 08.12 на Русораме первый запуск после установки не показал вкладок
+        # (разовое окно поверх) — закрыть «назад» и подождать ещё.
+        device.back()
+        human.pause(1.5, 2)
+        if adb.current_app()[0] != MBS_PACKAGE:
+            return "в Meta Business Suite нет вкладки «More»; на экране: " + _mbs_seen(nodes)
+        more, nodes = _mbs_wait(test, 8)
+    if more is None:
+        return "в Meta Business Suite нет вкладки «More»; на экране: " + _mbs_seen(nodes)
     ui.tap_node(more)
     item, nodes = _mbs_wait(lambda n: _label(n) in MBS_INSIGHTS, 10)
     if item is None:
-        MBS["why"] = "в меню Meta Business Suite нет «Insights»"
-        return False
+        return "в меню Meta Business Suite нет «Insights»; на экране: " + _mbs_seen(nodes)
     ui.tap_node(_clickable_at(nodes, item))
-    card, _ = _mbs_wait(lambda n: n.clickable and _label(n).split(",")[0].strip() in IG_VIEWS, 15)
-    if card is None:
-        MBS["why"] = "в «Insights» Meta Business Suite нет карточки «Views»"
+    if _mbs_card() is None:
+        return "в «Insights» Meta Business Suite нет карточки «Views»"
+    return ""
+
+
+def _mbs_insights(w, h, folder=None, log=None):
+    """Открыть Meta Business Suite на «Insights». True — открыто.
+
+    Жёсткий путь — два раза с перезапуском (первый запуск бывает с разовым
+    окном). Не вышло — дорогу ищет модель (`statnav`, цель «mbs») и запоминает
+    её: приложение поменяли — программа находит новый путь сама."""
+    why = ""
+    for _ in range(2):
+        if abort.requested():
+            MBS["why"] = "остановлено"
+            return False
+        if not _mbs_open():
+            why = "Meta Business Suite не открылся"
+            continue
+        why = _mbs_route(w, h)
+        if not why:
+            return True
+    MBS["why"] = why
+    if folder is None:
         return False
-    return True
+    import statnav
+    got = statnav.find_stats(
+        "mbs", MBS_PACKAGE, snap=lambda: _snap(folder, "facebook_mbsnav", package=MBS_PACKAGE),
+        start=_mbs_open, ver=_app_version(MBS_PACKAGE), log=log)
+    if got:
+        try:
+            os.remove(got["path"])
+        except OSError:
+            pass
+        if _mbs_card(8) is not None:
+            _note(folder, "facebook_mbsnav", f"{why} — путь к «Insights» нашла модель ({got['how']})")
+            return True
+    MBS["why"] = f"{why}; модель: {statnav.LAST.get('why') or 'не нашла'}"
+    return False
 
 
 def _mbs_date_button(nodes, w, h):
@@ -4887,16 +5064,30 @@ def _mbs_period(first, last, w, h):
     return True, ""
 
 
-def _shot_facebook_mbs(folder, w, h, first, last):
+def _shot_facebook_mbs(folder, w, h, first, last, log=None):
     """Facebook за first..last через Meta Business Suite. Снимок или None
     (причина — в MBS["why"])."""
     MBS["why"] = ""
-    if not _mbs_insights(w, h):
+    if not _mbs_insights(w, h, folder, log):
         return None
     ok, why = _mbs_period(first, last, w, h)
     if not ok:
-        MBS["why"] = why
-        return None
+        # Выбор дат поменяли — диапазон выбирает модель (не запоминаем: даты
+        # каждый раз другие).
+        import statnav
+        picked = statnav.pick_day(
+            "mbs", MBS_PACKAGE, snap=lambda: _snap(folder, "facebook_mbsday", package=MBS_PACKAGE),
+            accept=lambda period: _any_range(period) == (first, last), day=_span(first, last),
+            ver=_app_version(MBS_PACKAGE), log=log, remember=False,
+            goal=statnav.RANGE_GOAL.format(first=f"{first:%d.%m.%Y}", last=f"{last:%d.%m.%Y}"))
+        if not picked:
+            MBS["why"] = why + "; модель выбрать тоже не смогла"
+            return None
+        try:
+            os.remove(picked["path"])
+        except OSError:
+            pass
+        _note(folder, "facebook_mbsnav", f"{why} — период выбрала модель")
     views = ""
     for _ in range(3):                               # число приходит после смены периода
         views = _mbs_views(h)
@@ -4916,18 +5107,25 @@ def _shot_facebook_mbs(folder, w, h, first, last):
     return path
 
 
-def _shot_facebook(folder, w, h, days=None, videos=None):
+def _shot_facebook(folder, w, h, days=None, videos=None, log=None):
     """Снимок статистики Facebook и просмотры за период. Начало — свой профиль
     на вкладке Reels (_read_profile). Есть профессиональная панель — её
     «Analytics»; нет — «Post details» свежего рилса, а число за период —
     по своим снимкам."""
+    _note(folder, "facebook_mbs", "")
+    _note(folder, "facebook_mbsnav", "")
     if (days == 1 or days in ("week", "month") or custom_day(days)) and _installed(MBS_PACKAGE):
         first, last = report_span(days if days != 1 else "day")
-        path = _shot_facebook_mbs(folder, w, h, first, last)
+        path = _shot_facebook_mbs(folder, w, h, first, last, log)
         if path and _notes_in(folder).get("facebook_views"):
             return path
-        _note(folder, "facebook_fallback", "Meta Business Suite: " + (MBS["why"] or "не вышло")
+        # Не в «_fallback»: тот значит «маршрут профиля сломался», и по нему
+        # `_route_broke` отдавал Facebook модели, а она приносила «28 days»
+        # вместо недели и стирала причину (08.12, Русорама).
+        _note(folder, "facebook_mbs", "Meta Business Suite: " + (MBS["why"] or "не вышло")
               + " — снял через профиль Facebook")
+        if log is not None:
+            log.append("  Facebook: " + _notes_in(folder)["facebook_mbs"])
         device.stop_app(MBS_PACKAGE)
         device.open_app(FB_PACKAGE)                  # обратно к своему профилю — как было
         human.pause(4, 5)
@@ -5175,8 +5373,17 @@ def _th_chart_ctx(folder, nodes, shown, w, h):
                          TH_ASK, "Threads")
 
     # Левая граница — первая точка графика, а не край экрана: левее неё
-    # подсказка не всплывает (07.12: палец у x=81 при графике от 178).
-    return spot[0], pitch, left, w - int(w * 0.03), read
+    # подсказка не всплывает (07.12: палец у x=81 при графике от 178). Правая —
+    # последняя точка (~1217 при подписи до 1215): правее подсказки тоже нет
+    # (08.12, Русорама: у 1225 — пусто, и «05.12: подсказка не встала»).
+    return spot[0], pitch, left, min(w - int(w * 0.03), spot[0] + int(w * 0.013)), read
+
+
+def _th_sparse(shown):
+    """Окно графика Threads за `shown` дней — для дней без точки (`_walk_chart`).
+    Вчера нулём не считаем: Threads мог его ещё не досчитать."""
+    today = dt.date.today()
+    return {"first": today - dt.timedelta(days=shown or 7), "last": today - dt.timedelta(days=2)}
 
 
 def _th_x_of(day, last, pitch):
@@ -5191,9 +5398,15 @@ def _th_pick_day(folder, nodes, day, shown, w, h):
     if ctx is None:
         return None
     last, pitch, lo, hi, read = ctx
-    got = _walk_chart(day, _th_x_of(day, last, pitch), pitch, lo, hi, read)
+    got = _walk_chart(day, _th_x_of(day, last, pitch), pitch, lo, hi, read, sparse=_th_sparse(shown))
     if got is None:
         return None
+    if got[2] is None:                             # дня на графике нет — ноль просмотров
+        try:
+            os.remove(os.path.join(folder, TH_TIP_FILE))
+        except OSError:
+            pass
+        return got[0], got[1], _snap(folder, "threads")
     path = os.path.join(folder, "threads.png")
     os.replace(got[2], path)
     return got[0], got[1], path
@@ -5207,7 +5420,8 @@ def _th_sum(folder, nodes, first, last_day, shown, w, h):
     if ctx is None:
         return None, "графика «Views» нет"
     last, pitch, lo, hi, read = ctx
-    total, why = _chart_sum(first, last_day, _th_x_of(first, last, pitch), pitch, lo, hi, read)
+    total, why = _chart_sum(first, last_day, _th_x_of(first, last, pitch), pitch, lo, hi, read,
+                            sparse=_th_sparse(shown))
     try:
         os.remove(os.path.join(folder, TH_TIP_FILE))
     except OSError:
@@ -5289,7 +5503,9 @@ def _shot_threads(folder, w, h, days=None):
         path = _snap(folder, "threads")
         if total is not None:
             _views_note(folder, "threads", _fmt_views(total), _span(*asked))
-            _note(folder, "threads", f"за {_span(*asked)} — сумма дневных чисел графика")
+            zeros = WALK.get("zeros") or []
+            _note(folder, "threads", f"за {_span(*asked)} — сумма дневных чисел графика"
+                  + (f"; дней без просмотров (точки на графике нет): {', '.join(zeros)}" if zeros else ""))
         else:
             _views_note(folder, "threads", "", "")
             _note(folder, "threads_miss", f"за {_span(*asked)} выбрать не вышло — {why}")
@@ -5301,7 +5517,9 @@ def _shot_threads(folder, w, h, days=None):
         got = _th_pick_day(folder, nodes, day, shown, w, h)
         if got is not None:
             _views_note(folder, "threads", got[1], f"{day:%d.%m}")
-            _note(folder, "threads", f"за {day:%d.%m} — число из подсказки на графике")
+            _note(folder, "threads", f"за {day:%d.%m} — " + (
+                "точки этого дня на графике нет: просмотров не было" if WALK.get("zero")
+                else "число из подсказки на графике"))
         else:
             # Последний снимок удержания — подсказка за ЧУЖОЙ день. Оставить
             # его нельзя: `_reread` дочитывал с него число и выдавал его за
@@ -5327,12 +5545,21 @@ def _shot_threads(folder, w, h, days=None):
         if got is not None:
             when, views, path = got
             yesterday = dt.date.today() - dt.timedelta(days=1)
-            _views_note(folder, "threads", views, f"{when:%d.%m}")
             _note(folder, "threads_daywhy", "")
-            _note(folder, "threads", f"за {when:%d.%m} — число из подсказки на графике"
-                  if when >= yesterday else
-                  f"за {when:%d.%m} — последний день, который Threads уже посчитал "
-                  "(вчерашнего на графике ещё нет)")
+            if (yesterday - when).days >= 2:
+                # Последняя точка графика — два дня назад и раньше (08.12,
+                # Русорама: 04.12). Досчитывает Threads не дольше дня, значит,
+                # точек нет потому, что просмотров не было: точки на графике
+                # только у дней с просмотрами (`_walk_chart(sparse=…)`).
+                _views_note(folder, "threads", "0", f"{yesterday:%d.%m}")
+                _note(folder, "threads", f"за {yesterday:%d.%m} — 0: точки этого дня на графике нет, "
+                      f"последний день с просмотрами — {when:%d.%m} ({views})")
+            else:
+                _views_note(folder, "threads", views, f"{when:%d.%m}")
+                _note(folder, "threads", f"за {when:%d.%m} — число из подсказки на графике"
+                      if when >= yesterday else
+                      f"за {when:%d.%m} — последний день, который Threads уже посчитал "
+                      "(вчерашнего на графике ещё нет)")
             device.back()                           # к профилю
             human.pause(0.8, 1.2)
             return path
