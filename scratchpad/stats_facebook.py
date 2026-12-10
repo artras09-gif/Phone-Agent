@@ -402,7 +402,7 @@ print("\nтелефон без Facebook")
 answers = {}
 accstats.adb.shell = lambda cmd, **k: answers.get(cmd.split()[-1], "")
 check("Facebook нет — сеть пропускается", accstats._has_app("facebook") is False)
-answers[PKG] = "package:/data/app/base.apk"
+answers[accstats.MBS_PACKAGE] = "package:/data/app/base.apk"   # Facebook — через MBS (10.12)
 check("Facebook есть — снимается", accstats._has_app("facebook") is True)
 check("TikTok проверкой не пропускается никогда", accstats._has_app("tiktok") is True)
 check("Facebook в списке сетей статистики", "facebook" in accstats.SHOTS and "facebook" in config.FEED_APPS)

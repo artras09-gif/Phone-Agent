@@ -87,6 +87,7 @@ TESTS = [
     ("scratchpad/stats_hidden.py", "невидимые копии кнопок TikTok, обрезанная «Custom», календарь Instagram ниже края"),
     ("scratchpad/stats_blind.py", "«Аналитика» TikTok без подписей — по снимку; Instagram без дерева; окно доступа TikTok"),
     ("scratchpad/stats_customday.py", "статистика за свой день: даты за месяц, кнопка в боте, день с графиков Facebook и Threads"),
+    ("scratchpad/stats_mbs.py", "Instagram и Facebook только через Meta Business Suite: подписчики, периоды, долгая загрузка"),
     ("scratchpad/stats_facebook.py", "статистика Facebook: плитки «plays», «Post details», прибавка по снимкам"),
     ("scratchpad/adb_focus.py", "текущее приложение — не из снимка последнего зависания (LAST ANR)"),
     ("scratchpad/route_check.py", "утренняя пробная публикация: без финальной кнопки, в бот только поломки"),

@@ -262,7 +262,9 @@ NAV_WORDS = {"главная", "home", "интересное", "discover", "др
              "create", "входящие", "inbox", "профиль", "profile", "вы", "you", "подписки",
              "subscriptions", "поиск", "search", "reels", "shorts", "inicio", "amigos",
              "crear", "bandeja de entrada", "perfil", "tú", "suscripciones", "buscar"}
-FOLLOWERS = re.compile(r"подписчик|followers|subscribers|фолловер|seguidores|suscriptores", re.I)
+# «Follower» / «subscriber» — в единственном числе (10.12: TikTok «16 Follower»
+# на 25080RABDG, и подписчики TikTok не снимались вовсе).
+FOLLOWERS = re.compile(r"подписчик|followers?\b|subscribers?\b|фолловер|seguidor(?:es)?\b|suscriptor(?:es)?\b", re.I)
 # «просмотрел» (фраза «ваш профиль просмотрел 1 человек») — НЕ просмотры видео.
 VIEWS_WORD = re.compile(r"просмотр(?:а|ов)?\b|views?\b|воспроизведени|plays?\b", re.I)
 JUST_NUMBER = re.compile(r"^\s*▶?\s*\d[\d   .,]*\s*(тыс\.?|млн\.?|млрд\.?|[kmbкм]\.?)?\s*$", re.I)
@@ -519,7 +521,9 @@ def _read_profile(net, cfg, result):
         nodes = ui.dump(retries=2, tolerant=True)
         own = _own_state(nodes, cfg, h)
         last = cfg["steps"][-1]
-        for k in range(4):
+        # ~40 с, а не 4 круга (~10 с): за VPN профиль грузится минутами, пока
+        # сторож (`_StallWatch`, 15 с тишины) не погасит и не включит экран.
+        for k in range(14):
             check_stopped()
             if own is not None:
                 break
@@ -601,14 +605,18 @@ def _read_profile(net, cfg, result):
     # Модель — только если экран не читается вовсе. Прочитали, а видео нет —
     # это честный ноль (живьём: у TikTok видео не оказалось), и модель по
     # снимку могла бы «увидеть» просмотры, которых нет.
-    if not readable:
+    # Экран читается, а подписчиков в дереве нет (10.12: шапка канала YouTube
+    # 2026 — подпись «… subscribers» рисуется без текста) — со снимка берём
+    # ТОЛЬКО подписчиков, видео — из дерева.
+    if not readable or (found["followers"] is None and _vision_set_up()):
         shot = os.path.join(tempfile.gettempdir(), f"pa_profile_{net}.png")
         try:
             adb.screenshot(shot)
             seen = _ask_vision(shot, net)
             found["followers"] = found["followers"] if found["followers"] is not None \
                 else seen.get("followers")
-            found["videos"] = found["videos"] or seen.get("videos", [])
+            if not readable:
+                found["videos"] = found["videos"] or seen.get("videos", [])
         except Exception:
             pass
         finally:
@@ -865,7 +873,15 @@ def collect(net, log=None, shots=False, days=None, folder=None, tiles=True):
     # раньше паузы обрывались, а шаги до конца сети шли вслепую, без ожиданий.
     abort.guard()
     try:
-        (_read_threads if net == "threads" else _read_profile)(net, cfg, result)
+        if net in MBS_NETS:
+            folder = (folder or shots_dir()) if shots else None
+            _collect_mbs(net, result, folder, days, log, shots)
+            if shots:
+                _remember_stat_account(net, folder)
+                if _notes_in(folder).get(SHOT_FILES[net]):
+                    say(f"  {TITLES[net]}: {_notes_in(folder)[SHOT_FILES[net]]}")
+        else:
+            (_read_threads if net == "threads" else _read_profile)(net, cfg, result)
         if abort.requested():
             # После «Остановить» паузы обрываются, и дальше шаги шли бы
             # вслепую, без ожиданий — не начинаем, а сразу на рабочий стол.
@@ -873,7 +889,7 @@ def collect(net, log=None, shots=False, days=None, folder=None, tiles=True):
             return result
         # Снимки — только со СВОЕГО открытого профиля: иначе «☰ справа вверху»
         # нажалось бы на любом экране, где агент застрял.
-        if shots and not result["why"] and net in SHOTS:
+        if shots and not result["why"] and net in SHOTS and net not in MBS_NETS:
             folder = folder or shots_dir()
             # Имя аккаунта — до снимков: по нему YouTube Studio выбирает канал
             # в окне «Accounts» (см. `_yt_enter`).
@@ -938,7 +954,7 @@ def collect(net, log=None, shots=False, days=None, folder=None, tiles=True):
         result["why"] = f"сбой {type(e).__name__}: {e}"[:120]
     finally:
         abort.unguard()             # закрыть приложение и уйти домой — уже можно
-        device.finish_app(cfg["package"], log)
+        device.finish_app(MBS_PACKAGE if net in MBS_NETS else cfg["package"], log)
         try:
             device.go_home()
         except Exception:
@@ -1295,7 +1311,7 @@ def _odd_views(folder, name, views, when):
 # снимке — и видно, ПОСЛЕ ЧЕГО сломалось, а не гадать.
 
 def _stats_package(net):
-    return STUDIO if net == "shorts" else NETS[net]["package"]
+    return STUDIO if net == "shorts" else MBS_PACKAGE if net in MBS_NETS else NETS[net]["package"]
 
 
 def _app_version(package):
@@ -1590,6 +1606,10 @@ def _has_app(net):
     """Есть ли на телефоне приложение сети, которой может и не быть (Facebook).
     Обязательные сети — всегда «да»: их отсутствие — сбой, о нём скажут."""
     cfg = NETS.get(net) or {}
+    if net == "facebook":
+        # Facebook снимается через Meta Business Suite: нет его — Facebook
+        # пропускаем молча (Instagram о нём скажет).
+        cfg = dict(cfg, package=MBS_PACKAGE)
     if not cfg.get("optional"):
         return True
     try:
@@ -1805,7 +1825,10 @@ def _fallback(folder, name, text):
 
 
 def _span(first, last):
-    """«19.10» или «19.10–20.10»."""
+    """«19.10» или «19.10–20.10»; год и больше — с годами («10.12.2025–09.12.2026»:
+    10.12 без них читалось как «10.12–09.12», непонятно)."""
+    if (last - first).days > 300:
+        return f"{first:%d.%m.%Y}–{last:%d.%m.%Y}"
     return f"{first:%d.%m}" if first == last else f"{first:%d.%m}–{last:%d.%m}"
 
 
@@ -2981,8 +3004,10 @@ def _shot_tiktok(folder, w, h, days=None, again=False):
             human.pause(1.5, 2)
         return _shot_tiktok(folder, w, h, days, again=True)
     # Вкладки есть, а ряда периодов нет: либо он ещё едет, либо его не будет
-    # вовсе (статистику аккаунта TikTok ещё считает). Даём ему время.
-    for _ in range(3):
+    # вовсе (статистику аккаунта TikTok ещё считает). Даём ему время — ~40 с:
+    # 10.12 за VPN тут висели серые заготовки, пока сторож (`_StallWatch`) не
+    # погасит и не включит экран; по 3 кругам это сходило за «прочерки».
+    for _ in range(14):
         if not _tt_bare(nodes, w, h):
             break
         human.pause(2, 2.5)
@@ -3095,8 +3120,10 @@ def _yt_analytics(w, h):
     """Вкладка «Аналитика» YouTube Studio — средняя внизу. True — открыта.
 
     Сразу после запуска касание теряется (живьём 2026-10-22 первое попало
-    в загрузку и осталась «Главная»), поэтому — с проверкой и повтором."""
-    for _ in range(3):
+    в загрузку и осталась «Главная»), поэтому — с проверкой и повтором.
+    Кругов 8 (~45 с), а не 3: 10.12 за VPN вкладка висела на загрузке, пока
+    сторож (`_StallWatch`, 15 с) не погасит и не включит экран."""
+    for _ in range(8):
         nodes = ui.dump(retries=2, tolerant=True)
         if any(_label(n) in YT_TABS and n.bounds[1] < h * 0.2 for n in nodes or []):
             return True
@@ -4845,15 +4872,30 @@ MBS_CUSTOM = re.compile(r"^(custom|свой|personalizado)\b", re.I)
 MBS_PRESET = re.compile(r"^(.+?),\s*(.+?)\s*$")
 MBS_CONFIRM = ["Confirm", "Подтвердить", "Confirmar"]
 MBS_MONTH = re.compile(r"^([A-Za-zА-Яа-яéñ.]{3,})$")
-MBS = {"why": ""}
+MBS = {"why": "", "neterr": False}
+MBS_NET_ERROR = re.compile(r"^(network error|ошибка сети|error de red)$", re.I)
+MBS_NET_WHY = ("«Insights» Meta Business Suite пишет «Network error» — Meta не отдаёт статистику "
+               "(интернет или VPN на телефоне); главная при этом открывается")
 
 
 def _mbs_range_of(text):
     """«Nov 1 - Nov 30, 2026» / «Dec 7, 2026» -> (первый, последний) или None."""
+    years = [int(y) for y in re.findall(r"\b(20\d\d)\b", text or "")]
     text = re.sub(r",?\s*20\d\d\b", "", text or "").strip()
     parts = re.split(r"\s*[-–]\s*", text, maxsplit=1)
     first, last = _day_of(parts[0]), _day_of(parts[-1])
-    return (first, last) if first and last else None
+    if not (first and last):
+        return None
+    # Год за 365 дней: «Dec 10, 2025 - Dec 9, 2026» — у каждого края свой год.
+    if years:
+        try:
+            last = last.replace(year=years[-1])
+            first = first.replace(year=years[0] if len(years) > 1 else years[-1])
+        except ValueError:
+            pass
+    if first > last:
+        first = first.replace(year=first.year - 1)
+    return first, last
 
 
 def _mbs_wait(test, wait=15):
@@ -4876,9 +4918,88 @@ def _mbs_open():
     return device.wait_for_app(MBS_PACKAGE, timeout=25)
 
 
-def _mbs_card(wait=15):
-    card, _ = _mbs_wait(lambda n: n.clickable and _label(n).split(",")[0].strip() in IG_VIEWS, wait)
-    return card
+def _mbs_card(wait=100):
+    """Карточка «Views» на «Insights» или None. «Network error» вместо неё —
+    MBS["neterr"] (ждать дальше незачем)."""
+    # 10.12 на 25080RABDG «Insights» крутил загрузку минутами, а потом писал
+    # «Network error» (главная при этом грузилась) — по 15 с карточку не
+    # дожидались и уходили в приложение Facebook, причина в отчёте была неверной.
+    # Живьём «Network error» встаёт через ~93 с спиннера. Зато если, пока он
+    # крутится, погасить и включить экран, «Insights» грузится за 3 с (3 из 3
+    # живьём 10.12): приложение заново шлёт запрос. Повтор входа и «домой и
+    # обратно» не помогали. Поэтому: 12 с ждём, потом экран выкл/вкл.
+    MBS["neterr"] = False
+    test = lambda n: (n.clickable and _label(n).split(",")[0].strip() in IG_VIEWS
+                      or bool(MBS_NET_ERROR.match(_label(n))))
+    hit, _ = _mbs_wait(test, min(wait, 12))
+    if (hit is None or MBS_NET_ERROR.match(_label(hit))) and wait > 12:
+        _mbs_kick()
+        hit, _ = _mbs_wait(test, wait - 12)
+    if hit is not None and MBS_NET_ERROR.match(_label(hit)):
+        MBS["neterr"] = True
+        return None
+    return hit
+
+
+class _StallWatch:
+    """Сторож зависшей загрузки на время сбора статистики.
+
+    10.12 на 25080RABDG (за VPN NekoBox) запросы приложений висели минутами —
+    «Insights» Meta Business Suite (потом «Network error»), канал YouTube —
+    а стоило погасить и включить экран, и всё приходило за 3 с (повтор входа,
+    «домой и обратно» и выкл/вкл ЗАРАНЕЕ — не помогали). Похоже, VPN молча
+    рвёт простаивающие соединения, а приложение ждёт ответа по мёртвому; при
+    возврате на экран шлёт запрос заново. Поэтому: экран почти пустой (≤ 8
+    подписей) и 15 с не меняется — крутится загрузка: выкл/вкл экрана, не
+    чаще раза в 40 с."""
+
+    QUIET, SPARSE, GAP = 15.0, 8, 40.0
+
+    def __init__(self, dump, log=None):
+        self.dump, self.log = dump, log
+        self.sig, self.since, self.last, self.kicks = None, 0.0, -1e9, 0
+
+    def __call__(self, *a, **k):
+        nodes = self.dump(*a, **k)
+        sig = tuple(sorted({_label(n) for n in nodes or [] if _label(n)}))
+        now = time.monotonic()
+        if sig != self.sig:
+            self.sig, self.since = sig, now
+        elif len(sig) <= self.SPARSE and now - self.since > self.QUIET and now - self.last > self.GAP:
+            self.last, self.kicks, self.sig = now, self.kicks + 1, None
+            if self.log is not None:
+                self.log.append("  экран 15 с грузится — гашу и включаю экран")
+            _mbs_kick()
+            nodes = self.dump(*a, **k)
+        return nodes
+
+
+def _net_failed(net, data, folder):
+    """Почему сеть не снялась ("" — снялась): нет числа за период."""
+    if data.get("why") and data["why"] != "остановлено":
+        return data["why"]
+    said = _notes_in(folder)
+    name = SHOT_FILES[net]
+    # Число есть, но за другой период (10.12: календарь TikTok разово не
+    # прочёлся, и вместо ноября встала неделя; второй заход выбрал ноябрь).
+    if ", а не " in said.get(name + "_when", "") or "выбрать не вышло" in said.get(name, ""):
+        return said.get(name) or said.get(name + "_when")
+    if said.get(name + "_views"):
+        return ""
+    return said.get(name + "_why") or said.get(name + "_miss") or said.get(name) or "числа нет"
+
+
+def _mbs_kick():
+    """Погасить и включить экран: зависшие запросы приложения уходят заново
+    (10.12, 25080RABDG за VPN: «Insights» MBS и канал YouTube висели минутами,
+    после выкл/вкл экрана грузились за 3 с)."""
+    try:
+        device.lock()
+        human.pause(3, 4)
+        device.unlock()
+        human.pause(1, 1.5)
+    except adb.AdbError:
+        pass
 
 
 def _mbs_seen(nodes, limit=6):
@@ -4910,13 +5031,24 @@ def _mbs_route(w, h):
     item, nodes = _mbs_wait(lambda n: _label(n) in MBS_INSIGHTS, 10)
     if item is None:
         return "в меню Meta Business Suite нет «Insights»; на экране: " + _mbs_seen(nodes)
-    ui.tap_node(_clickable_at(nodes, item))
-    if _mbs_card() is None:
-        return "в «Insights» Meta Business Suite нет карточки «Views»"
-    return ""
+    for attempt in range(2):
+        ui.tap_node(_clickable_at(nodes, item))
+        if _mbs_card() is not None:
+            return ""
+        if not MBS["neterr"] or attempt == 1:
+            break
+        # «Network error» — назад в «More», переждать и войти ещё раз.
+        device.back()
+        human.pause(20, 30)
+        item, nodes = _mbs_wait(lambda n: _label(n) in MBS_INSIGHTS, 10)
+        if item is None:
+            break
+    if MBS["neterr"]:
+        return MBS_NET_WHY
+    return "«Insights» Meta Business Suite не загрузился за 100 с — нет карточки «Views»"
 
 
-def _mbs_insights(w, h, folder=None, log=None):
+def _mbs_insights(w, h, folder=None, log=None, name="facebook"):
     """Открыть Meta Business Suite на «Insights». True — открыто.
 
     Жёсткий путь — два раза с перезапуском (первый запуск бывает с разовым
@@ -4933,20 +5065,24 @@ def _mbs_insights(w, h, folder=None, log=None):
         why = _mbs_route(w, h)
         if not why:
             return True
+        if MBS["neterr"]:
+            break                     # дорога верная, Meta не отдаёт данные — модель не поможет
     MBS["why"] = why
+    if MBS["neterr"]:
+        return False
     if folder is None:
         return False
     import statnav
     got = statnav.find_stats(
-        "mbs", MBS_PACKAGE, snap=lambda: _snap(folder, "facebook_mbsnav", package=MBS_PACKAGE),
+        "mbs", MBS_PACKAGE, snap=lambda: _snap(folder, name + "_mbsnav", package=MBS_PACKAGE),
         start=_mbs_open, ver=_app_version(MBS_PACKAGE), log=log)
     if got:
         try:
             os.remove(got["path"])
         except OSError:
             pass
-        if _mbs_card(8) is not None:
-            _note(folder, "facebook_mbsnav", f"{why} — путь к «Insights» нашла модель ({got['how']})")
+        if _mbs_card(20) is not None:
+            _note(folder, name + "_mbsnav", f"{why} — путь к «Insights» нашла модель ({got['how']})")
             return True
     MBS["why"] = f"{why}; модель: {statnav.LAST.get('why') or 'не нашла'}"
     return False
@@ -4960,8 +5096,17 @@ def _mbs_date_button(nodes, w, h):
 
 
 def _mbs_open_presets(w, h):
-    nodes = ui.dump(retries=2, tolerant=True) or []
-    button = _mbs_date_button(nodes, w, h)
+    # После «Confirm» и смены аккаунта «Insights» грузится заново — кнопки дат
+    # в дереве ещё нет (10.12, MBS 581); ждём её, а не первый снимок.
+    _mbs_card()
+    end = time.monotonic() + 30
+    button = None
+    while True:
+        nodes = ui.dump(retries=2, tolerant=True) or []
+        button = _mbs_date_button(nodes, w, h)
+        if button is not None or time.monotonic() > end:
+            break
+        human.pause(1, 1.5)
     if button is None:
         return []
     ui.tap_node(button)
@@ -5028,13 +5173,19 @@ def _mbs_custom(first, last, w, h, nodes):
     return True
 
 
-def _mbs_views(h):
-    """Число карточки «Views» на «Insights»: «76.7K» или ""."""
-    for n in ui.dump(retries=2, tolerant=True) or []:
-        parts = [p.strip() for p in re.split(r",\s+", _label(n))]
-        if n.clickable and len(parts) >= 2 and parts[0] in IG_VIEWS and NUMBER.match(parts[1]):
-            return parts[1]
-    return ""
+def _mbs_views(h, wait=30):
+    """Число карточки «Views» на «Insights»: «76.7K» или "". Ждёт до wait с:
+    после смены периода или аккаунта число приходит не сразу."""
+    _mbs_card()                       # после смены периода «Insights» грузится заново
+    end = time.monotonic() + wait
+    while True:
+        for n in ui.dump(retries=2, tolerant=True) or []:
+            parts = [p.strip() for p in re.split(r",\s+", _label(n))]
+            if n.clickable and len(parts) >= 2 and parts[0] in IG_VIEWS and NUMBER.match(parts[1]):
+                return parts[1]
+        if time.monotonic() > end:
+            return ""
+        human.pause(1.5, 2)
 
 
 def _mbs_period(first, last, w, h):
@@ -5064,11 +5215,104 @@ def _mbs_period(first, last, w, h):
     return True, ""
 
 
-def _shot_facebook_mbs(folder, w, h, first, last, log=None):
-    """Facebook за first..last через Meta Business Suite. Снимок или None
-    (причина — в MBS["why"])."""
+# Instagram и Facebook — только через Meta Business Suite (10.12: «инсту и
+# фейсбук он собирал через бизнес сьют»). Приложения сетей не открываем.
+# Снято живьём 10.12 на 25080RABDG (MBS 581, по-английски):
+# - «Home»: две карточки аккаунтов — «Tras el velo / 10,316 Followers» слева
+#   (Facebook), «tras_el_velo_ / 3,388 Followers» справа (Instagram);
+# - «More» → «Insights»: вверху справа две безымянные кнопки — даты и
+#   переключатель аккаунта (значок сети ▾ → шторка «Facebook» / «Instagram»);
+#   заголовок «Your Instagram views increased…» называет выбранную сеть.
+MBS_NETS = {"reels": "Instagram", "facebook": "Facebook"}
+MBS_HOME = ["Home", "Главная", "Inicio"]
+MBS_FOLLOWERS = re.compile(r"^\s*(\d[\d\s.,]*\s*[KMКМkм]?)\s+(followers?|подписчик\w*|seguidores?)\s*$", re.I)
+
+
+def _mbs_top_buttons(nodes, w, h):
+    return sorted((n for n in nodes if n.clickable and not _label(n) and _sized(n)
+                   and n.bounds[3] < h * 0.13 and n.bounds[0] > w * 0.5), key=lambda n: n.bounds[0])
+
+
+def _mbs_headline(nodes, h):
+    """Какую сеть показывает «Insights» по заголовку: "Instagram", "Facebook" или ""."""
+    for n in nodes:
+        label = _label(n)
+        if n.bounds[1] < h * 0.25 and not n.clickable:
+            for kind in MBS_NETS.values():
+                if re.search(rf"\b{kind}\b", label):
+                    return kind
+    return ""
+
+
+def _mbs_switch(kind, w, h):
+    """На «Insights» выбрать аккаунт kind («Instagram» / «Facebook»). "" — выбран,
+    иначе почему."""
+    nodes = ui.dump(retries=2, tolerant=True) or []
+    if _mbs_headline(nodes, h) == kind:
+        return ""
+    top = _mbs_top_buttons(nodes, w, h)
+    if len(top) < 2:
+        return "на «Insights» нет переключателя Facebook/Instagram"
+    ui.tap_node(top[-1])
+    item, nodes = _mbs_wait(lambda n: n.clickable and _label(n) == kind, 10)
+    if item is None:
+        device.back()
+        return f"в переключателе аккаунтов Meta Business Suite нет «{kind}»" + (
+            f"; на экране: {_mbs_seen(nodes)}" if nodes else "")
+    ui.tap_node(item)
+    human.pause(2, 3)
+    got, nodes = _mbs_wait(lambda n: _mbs_headline([n], h) != "", 30)
+    if got is not None and _mbs_headline(nodes, h) != kind:
+        return f"переключил на «{kind}», а «Insights» показывает {_mbs_headline(nodes, h)}"
+    if _mbs_card() is None:
+        return MBS_NET_WHY if MBS["neterr"] else f"после переключения на «{kind}» не загрузилась карточка «Views»"
+    return ""
+
+
+def _mbs_home(w, h):
+    """Главная Meta Business Suite: {"Facebook": (имя, подписчики), "Instagram": …}."""
+    tab = next((n for n in ui.dump(retries=2, tolerant=True) or []
+                if n.clickable and _label(n) in MBS_HOME and n.bounds[1] > h * 0.85), None)
+    if tab is not None:
+        ui.tap_node(tab)
+    _, nodes = _mbs_wait(lambda n: bool(MBS_FOLLOWERS.match(_label(n))), 30)
+    counts = sorted((n for n in nodes if MBS_FOLLOWERS.match(_label(n)) and _sized(n)),
+                    key=lambda n: n.bounds[0])
+    pics = [k for k in MBS_NETS.values()
+            if any(k.lower() in _label(n).lower() and re.search(r"picture|фото|foto", _label(n), re.I)
+                   for n in nodes)]
+    # Слева Facebook, справа Instagram (так Meta их ставит). Одна карточка —
+    # чья она, говорит единственная аватарка.
+    kinds = ["Facebook", "Instagram"] if len(counts) >= 2 else pics[:1] if len(pics) == 1 else []
+    out = {}
+    for kind, count in zip(kinds, counts):
+        name = next((_label(n) for n in sorted(nodes, key=lambda n: -n.bounds[1])
+                     if _label(n) and not n.clickable and n.bounds[3] <= count.bounds[1] + 4
+                     and count.bounds[1] - n.bounds[3] < 120 and abs(n.bounds[0] - count.bounds[0]) < 140
+                     and not MBS_FOLLOWERS.match(_label(n))), "")
+        out[kind] = (name, parse_count(MBS_FOLLOWERS.match(_label(count)).group(1)))
+    return out
+
+
+def _mbs_span(days):
+    """Какой период выбирать в Meta Business Suite."""
+    if days == 1 or days is None or days in ("week", "month") or custom_day(days):
+        return report_span(days if days not in (1, None) else "day")
+    last = (SPAN_TODAY or dt.date.today()) - dt.timedelta(days=1)
+    back = 364 if days == ALL_TIME else max(int(days) - 1, 0)
+    return last - dt.timedelta(days=back), last
+
+
+def _shot_mbs(net, folder, w, h, first, last, log=None):
+    """Instagram или Facebook за first..last через Meta Business Suite («Insights»
+    нужной сети). Снимок или None (причина — в MBS["why"])."""
+    name, kind = SHOT_FILES[net], MBS_NETS[net]
     MBS["why"] = ""
-    if not _mbs_insights(w, h, folder, log):
+    if not _mbs_insights(w, h, folder, log, name):
+        return None
+    why = _mbs_switch(kind, w, h)
+    if why:
+        MBS["why"] = why
         return None
     ok, why = _mbs_period(first, last, w, h)
     if not ok:
@@ -5076,7 +5320,7 @@ def _shot_facebook_mbs(folder, w, h, first, last, log=None):
         # каждый раз другие).
         import statnav
         picked = statnav.pick_day(
-            "mbs", MBS_PACKAGE, snap=lambda: _snap(folder, "facebook_mbsday", package=MBS_PACKAGE),
+            "mbs", MBS_PACKAGE, snap=lambda: _snap(folder, name + "_mbsday", package=MBS_PACKAGE),
             accept=lambda period: _any_range(period) == (first, last), day=_span(first, last),
             ver=_app_version(MBS_PACKAGE), log=log, remember=False,
             goal=statnav.RANGE_GOAL.format(first=f"{first:%d.%m.%Y}", last=f"{last:%d.%m.%Y}"))
@@ -5087,24 +5331,77 @@ def _shot_facebook_mbs(folder, w, h, first, last, log=None):
             os.remove(picked["path"])
         except OSError:
             pass
-        _note(folder, "facebook_mbsnav", f"{why} — период выбрала модель")
-    views = ""
-    for _ in range(3):                               # число приходит после смены периода
-        views = _mbs_views(h)
-        if views:
-            break
-        human.pause(1.5, 2)
-    path = _snap(folder, "facebook", package=MBS_PACKAGE)
+        _note(folder, name + "_mbsnav", f"{why} — период выбрала модель")
+    views = _mbs_views(h)
+    if _mbs_headline(ui.dump(retries=2, tolerant=True) or [], h) not in ("", kind):
+        MBS["why"] = f"после выбора дат «Insights» показывает не {kind}"
+        return None
+    path = _snap(folder, name, package=MBS_PACKAGE)
     if not views:
-        MBS["why"] = "в карточке «Views» нет числа"
+        net = any(MBS_NET_ERROR.match(_label(n)) for n in ui.dump(retries=2, tolerant=True) or [])
+        MBS["why"] = MBS_NET_WHY if net else "в карточке «Views» нет числа"
         return path
     full = _full_views(views)
-    _views_note(folder, "facebook", _fmt_views(full) if full is not None else views, _span(first, last))
-    _note(folder, "facebook_source", "")
-    _note(folder, "facebook_how", f"Meta Business Suite: «{views}» — Meta округляет")
-    _note(folder, "facebook", f"Meta Business Suite · Insights — за {_span(first, last)}: {views}")
-    device.stop_app(MBS_PACKAGE)
+    _views_note(folder, name, _fmt_views(full) if full is not None else views, _span(first, last))
+    _note(folder, name + "_source", "")
+    _note(folder, name + "_how", f"Meta Business Suite: «{views}» — Meta округляет")
+    _note(folder, name, f"Meta Business Suite · Insights · {kind} — за {_span(first, last)}: {views}")
     return path
+
+
+def _shot_facebook_mbs(folder, w, h, first, last, log=None):
+    return _shot_mbs("facebook", folder, w, h, first, last, log)
+
+
+def _collect_mbs(net, result, folder, days, log=None, shots=True):
+    """Instagram / Facebook целиком через Meta Business Suite: имя и подписчики
+    с «Home», просмотры за период с «Insights». Не вышло — ещё раз с нуля;
+    причина — в заметке сети и в result["why"]."""
+    name, kind = SHOT_FILES[net], MBS_NETS[net]
+    for key in ("_fallback", "_how", "_navfail", "_mbsnav", "_mbs", "_views", "_when", "_miss", "_source"):
+        if shots:
+            _note(folder, name + key, "")
+    if not _installed(MBS_PACKAGE):
+        result["why"] = "Meta Business Suite не установлен — Instagram и Facebook снимаются только через него"
+        return result
+    if shots:
+        _track_version(folder, net, log)
+    w, h = adb.screen_size()
+    why = ""
+    for attempt in range(2):
+        if abort.requested():
+            result["why"] = "остановлено"
+            return result
+        if not _mbs_open():
+            why = "Meta Business Suite не открылся"
+            continue
+        home = _mbs_home(w, h).get(kind)
+        if home:
+            if home[0]:
+                result["account"] = home[0]
+                if shots:
+                    _note(folder, name + "_account", home[0])
+            result["followers"] = home[1]
+        if not shots:
+            return result
+        if home is None and attempt == 0:
+            why = f"на главной Meta Business Suite нет аккаунта {kind}"
+            continue
+        first, last = _mbs_span(days)
+        path = _shot_mbs(net, folder, w, h, first, last, log)
+        if path:
+            result["shot"] = path
+        if path and _notes_in(folder).get(name + "_views"):
+            return result
+        why = MBS["why"] or "не вышло"
+        if MBS["neterr"]:
+            break                     # уже входили дважды — Meta не отдаёт данные
+        if log is not None and attempt == 0:
+            log.append(f"  {kind}: Meta Business Suite: {why} — пробую ещё раз")
+    _note(folder, name, "Meta Business Suite: " + why)
+    if not result.get("shot"):
+        result["why"] = "Meta Business Suite: " + why
+    return result
 
 
 def _shot_facebook(folder, w, h, days=None, videos=None, log=None):
@@ -5481,7 +5778,8 @@ def _shot_threads(folder, w, h, days=None):
         return None
     ui.tap_node(button)
     # Разовое окно «Insights just got an upgrade» → «Got it».
-    nodes, hit = _fb_wait(lambda n: _label(n) in TH_GOT_IT or _label(n) in TH_VIEWS, 15)
+    # 45 с, а не 15: за VPN «Insights» грузится, пока сторож не толкнёт экран.
+    nodes, hit = _fb_wait(lambda n: _label(n) in TH_GOT_IT or _label(n) in TH_VIEWS, 45)
     if hit is not None and _label(hit) in TH_GOT_IT:
         ui.tap_node(hit)
         nodes, hit = _fb_wait(lambda n: _label(n) in TH_VIEWS, 12)
@@ -5842,6 +6140,8 @@ def _collect_all(nets=None, log=None, days=None, folder=None, fresh=True, full=T
         _note(folder, "want", "%s..%s" % tuple(d.isoformat() for d in report_span(
             days if days != 1 else "day")))
     device.keep_awake(True)          # экран гаснет за ~30 с, а сетка грузится дольше
+    watch = _StallWatch(ui.dump, log)
+    ui.dump = watch
     try:
         for net in nets or config.STATS_APPS:
             if net not in NETS:
@@ -5853,10 +6153,21 @@ def _collect_all(nets=None, log=None, days=None, folder=None, fresh=True, full=T
             if not _has_app(net):
                 continue                          # Facebook есть не на каждом телефоне
             data = collect(net, log, shots=True, days=days, folder=folder, tiles=full)
+            why = _net_failed(net, data, folder)
+            if why and net not in MBS_NETS and not abort.requested():
+                if log is not None:
+                    log.append(f"  {TITLES[net]}: не снялось ({why[:90]}) — ещё попытка")
+                _mbs_kick()
+                again = collect(net, log, shots=True, days=days, folder=folder, tiles=full)
+                if again["followers"] is None:
+                    again["followers"] = data["followers"]
+                data = again
             if data["followers"] is not None or data["videos"]:
                 save(net, data)
             out[net] = data
     finally:
+        if ui.dump is watch:
+            ui.dump = watch.dump
         try:
             device.keep_awake(False)
             device.lock()

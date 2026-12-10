@@ -196,7 +196,7 @@ def read_profile(net, cfg, result):
 accstats._read_profile = read_profile
 closed = []
 accstats.device.finish_app = lambda package, log=None, **k: closed.append(package)
-res = accstats.collect("reels", log=None, shots=False)
+res = accstats.collect("tiktok", log=None, shots=False)   # Instagram теперь через MBS (10.12)
 say(res["why"] == "остановлено" and not any("11 11" in c for _, c in CALLS),
     "после кнопки следующий шаг не сделан, причина «остановлено»")
 say(closed and any("KEYCODE_HOME" in c for _, c in CALLS), "приложение закрыто, телефон на рабочем столе")
