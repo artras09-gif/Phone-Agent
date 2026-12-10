@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS stock (
     at     REAL,
     UNIQUE (chat, msg)
 );
--- Заказы монтажа из темы «Монтаж» (`montage.py`, 2026-11-25): переживают
+-- Заказы монтажа из темы «Монтаж» (`montaj`, 2026-11-25): переживают
 -- перезапуск, и одну ссылку дважды не монтируем.
 CREATE TABLE IF NOT EXISTS montage (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

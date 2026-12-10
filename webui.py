@@ -1499,7 +1499,7 @@ IGLOGIN = {"busy": False, "text": "", "ok": None}
 
 
 def _ig_state():
-    import linkfetch
+    from montaj import linkfetch
 
     until = linkfetch.cookie_until() if linkfetch.has_cookies() else 0
     if IGLOGIN["busy"]:
@@ -1517,7 +1517,7 @@ def _ig_state():
 
 @command("ig-login")
 def _ig_login(body):
-    import iglogin
+    from montaj import iglogin
 
     if IGLOGIN["busy"]:
         return {"ok": True, "message": "окно входа уже открыто — войди в нём"}
@@ -1540,7 +1540,7 @@ def _ig_login(body):
 
 @command("ig-cookies")
 def _ig_cookies(body):
-    import linkfetch
+    from montaj import linkfetch
 
     raw = str(body.get("text") or "")
     if not raw.strip():
@@ -1555,8 +1555,8 @@ def _ig_cookies(body):
 
 @command("ig-logout")
 def _ig_logout(body):
-    import iglogin
-    import linkfetch
+    from montaj import iglogin
+    from montaj import linkfetch
 
     if IGLOGIN["busy"]:
         return {"ok": False, "error": "окно входа ещё открыто — закрой его или дождись входа"}
@@ -1590,13 +1590,13 @@ def _cmd_bot_setup(body):
 @command("montage-forget")
 def _cmd_montage_forget(body):
     """«Очистить память» шаблона монтажа: принятое и отвергнутое."""
-    import montage
+    import montaj
     import telegram_bot
 
     name = str(body.get("template") or "")
     if name not in [t["id"] for t in telegram_bot.montage_templates()["montage_templates"]]:
         return {"ok": False, "error": f"нет шаблона монтажа «{name}»"}
-    montage.forget(name)
+    montaj.forget(name)
     return {"ok": True, "message": "память шаблона очищена — «О чём канал» осталось"}
 
 

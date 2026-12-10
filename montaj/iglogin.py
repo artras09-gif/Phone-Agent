@@ -27,7 +27,7 @@ import time
 import urllib.parse
 import urllib.request
 
-import linkfetch
+from . import linkfetch
 
 PROFILE = os.path.join(linkfetch.HOME, "browser")
 LOGIN_URL = "https://www.instagram.com/accounts/login/"

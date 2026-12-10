@@ -69,7 +69,7 @@ def find_tool(name):
     return None
 
 
-# Монтаж (montage.py) — ffmpeg и yt-dlp. 26.11 монтаж не начался: ffmpeg на
+# Монтаж (пакет montaj) — ffmpeg и yt-dlp. 26.11 монтаж не начался: ffmpeg на
 # ПК был без ffprobe, программа пошла его докачивать, а связи не было.
 # Теперь оба вшиты: ffmpeg — zip-архивом (96 МБ -> 36 МБ; голым .exe он
 # распаковывался бы во временную папку при КАЖДОМ запуске, и антивирус
@@ -212,7 +212,7 @@ def ytdlp_stdlib():
     email и прочее. Список берётся из самого zip: обновится yt-dlp —
     пересборка возьмёт и его новые импорты."""
     sys.path.insert(0, SRC)
-    import linkfetch
+    from montaj import linkfetch
 
     try:
         path, _ = linkfetch.ensure("stable-py")
@@ -253,7 +253,7 @@ def run_pyinstaller():
         f.write(time.strftime("%Y%m%d-%H%M%S"))
 
     extra = data(os.path.join(SRC, "webui.html"), ".") + data(stamp, ".")
-    # Шаблоны монтажа (`montage.py`) читаются прямо из распаковки, как
+    # Шаблоны монтажа (`montaj`) читаются прямо из распаковки, как
     # webui.html; свои шаблоны человек кладёт в %LOCALAPPDATA%\PhoneAgent\templates.
     templates = os.path.join(SRC, "templates")
     for root, _, files in os.walk(templates):

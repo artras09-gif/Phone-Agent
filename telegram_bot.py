@@ -709,7 +709,7 @@ def post_stats(text):
 # Это не дела (`ROLES`): «/here» без слова сюда не относится — иначе тема
 # постинга стала бы и запасами, и бот удалял бы видео из неё же.
 #
-# «Монтаж» (2026-11-25, `montage.py`) — тоже полка: в его теме бот не
+# «Монтаж» (2026-11-25, пакет `montaj`) — тоже полка: в его теме бот не
 # публикует и не собирает ссылки в подборку, а монтирует присланное по
 # шаблону и кладёт готовое в запасы.
 SHELVES = ("stock", "archive", "montage")
@@ -843,9 +843,9 @@ def shelve(job, ok_all):
     if not src or not load_settings()["token"]:
         return ""
     if ok_all:
-        import montage
+        import montaj
 
-        montage.on_published(src.get("file"), job["caption"])   # память шаблона: принято
+        montaj.on_published(src.get("file"), job["caption"])   # память шаблона: принято
     stock, archive = shelf_home("stock"), shelf_home("archive")
     if not stock and not archive:
         return _shelf_hint(src) if ok_all else ""
@@ -1765,9 +1765,9 @@ def _handle(msg):
             _remember_stock(msg, chat_id, thread)
             _post_from_stock(msg, text, chat_id, thread)
         if shelf == "montage":
-            import montage
+            import montaj
 
-            montage.on_message(msg, text, chat_id, thread, sender, cfg["owner"])
+            montaj.on_message(msg, text, chat_id, thread, sender, cfg["owner"])
         if shelf:
             return
 
@@ -2090,24 +2090,15 @@ def setup():
 def montage_templates():
     """Шаблоны монтажа для списка в окне и выбранный (просьба 2026-11-26:
     «вынести в выпадающий список, в будущем будут ещё шаблоны»). Новый
-    шаблон — папка с template.json в templates (`montage.templates`), в
+    шаблон — папка с template.json в templates (`montaj.templates`), в
     списке он появляется сам. Выбор свой у каждого телефона: у телефона свой
     канал и своё оформление."""
-    import montage
+    import montaj
 
-    items = []
-    for name in montage.templates():
-        try:
-            tpl = montage.load_template(name)
-        except Exception:                          # битый template.json — не в списке
-            continue
-        mem = montage.memory(name)                 # память шаблона (27.11)
-        items.append({"id": name, "name": tpl.get("name") or name,
-                      "about": mem["about"] or str(tpl.get("texts", {}).get("about") or ""),
-                      "accepted": len(mem["accepted"]), "rejected": len(mem["rejected"])})
+    items = montaj.template_list()
     saved = _saved().get("montage_template") or ""
     ids = [t["id"] for t in items]
-    current = saved if saved in ids else (montage.DEFAULT_TEMPLATE if montage.DEFAULT_TEMPLATE in ids
+    current = saved if saved in ids else (montaj.DEFAULT_TEMPLATE if montaj.DEFAULT_TEMPLATE in ids
                                           else (ids[0] if ids else ""))
     return {"montage_templates": items, "montage_template": current}
 
@@ -2259,14 +2250,14 @@ def apply_setup(data):
     if template:
         _remember(montage_template=template)
         if "montage_about" in data:
-            import montage
+            import montaj
 
-            montage.set_about(template, data.get("montage_about"))
+            montaj.set_about(template, data.get("montage_about"))
     _fix_names()
     if shelf_home("montage"):
-        import montage
+        import montaj
 
-        montage.start()
+        montaj.start()
     return "настройки бота сохранены"
 
 
@@ -2340,13 +2331,13 @@ def _assign_shelf(kind, chat_id, here, name, place, auto=False):
 
 def _montage_hello():
     """Что сказать, когда тема стала «Монтажом», и чего не хватает для работы."""
-    import linkfetch
-    import montage
+    from montaj import linkfetch
+    import montaj
 
-    montage.start()
+    montaj.start()
     try:
-        name = montage.load_template(montage_templates()["montage_template"] or None).get("name")
-    except montage.MontageError as e:
+        name = montaj.load_template(montage_templates()["montage_template"] or None).get("name")
+    except montaj.MontageError as e:
         name = None
         warn = f"⚠ {e}."
     lines = [f". Кидай сюда видео — смонтирую по шаблону «{name or '?'}», модель напишет "
@@ -3262,10 +3253,10 @@ def _handle_callback(cq):
         return
     if data.startswith("m:"):
         # Под «✅ готово» монтажа: одобрить или переделать заголовок, описание, всё.
-        import montage
+        import montaj
 
         _call("answerCallbackQuery", {"callback_query_id": cq.get("id", ""),
-                                      "text": montage.on_button(
+                                      "text": montaj.on_button(
                                           data, chat_id, message_id,
                                           sender=str((cq.get("from") or {}).get("id", "")))},
               timeout=10)
@@ -3476,9 +3467,9 @@ def poll_forever(generation=0):
     if shelf_home("montage"):
         # Монтаж, прерванный перезапуском, доделывается; проверка скачивания
         # раз в сутки идёт в том же потоке.
-        import montage
+        import montaj
 
-        montage.start()
+        montaj.start()
     _REPLY.polling = True        # видео из этого потока качаются в своём (_later)
     said = ""
     conflict_since = None

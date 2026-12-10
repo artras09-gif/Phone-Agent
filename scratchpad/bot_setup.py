@@ -165,7 +165,8 @@ bot.apply_setup({"stats_time": ""})
 say(accstats.reports_due(monday) == [] and bot.setup()["stats_time"] == "", "время пустое — сама не шлёт")
 
 print("\n--- шаблон монтажа: выпадающий список (26.11) ---")
-import montage  # noqa: E402
+import montaj  # noqa: E402
+from montaj import common, placing, framing, media, subtitles, rendering, writing, orders  # noqa: E402,F401
 
 s = bot.setup()
 say(s["montage_template"] == "rusorama"
@@ -185,7 +186,7 @@ say("second" in ids and "broken" not in ids, f"новая папка с template
 bot.apply_setup({"montage_template": "second", "stats_time": "11:00"})
 s = bot.setup()
 say(s["montage_template"] == "second" and bot._saved()["montage_template"] == "second"
-    and montage.load_template(bot._saved()["montage_template"])["name"] == "Второй канал",
+    and common.load_template(bot._saved()["montage_template"])["name"] == "Второй канал",
     "выбор сохранён, монтаж возьмёт именно его")
 try:
     bot.apply_setup({"montage_template": "нет-такого", "stats_time": "13:00"})
@@ -199,8 +200,8 @@ say(bot._saved()["montage_template"] == "second", "сохранение без �
 
 print("\n--- память шаблона в окне (27.11): о чём канал, счётчик, очистка ---")
 import webui  # noqa: E402
-montage.remember("rusorama", "accepted", "Uno | dos", "Texto aceptado")
-montage.remember("rusorama", "rejected", "Tres", "Texto rechazado")
+writing.remember("rusorama", "accepted", "Uno | dos", "Texto aceptado")
+writing.remember("rusorama", "rejected", "Tres", "Texto rechazado")
 items = {t["id"]: t for t in bot.setup()["montage_templates"]}
 say(items["rusorama"]["accepted"] == 1 and items["rusorama"]["rejected"] == 1
     and items["rusorama"]["about"].startswith("канал о политике")
@@ -211,10 +212,10 @@ items = {t["id"]: t for t in bot.setup()["montage_templates"]}
 say(items["second"]["about"] == "Канал про кино" and items["rusorama"]["about"].startswith("канал о политике"),
     "«О чём канал» сохраняется выбранному шаблону и не трогает другой")
 bot.apply_setup({"stats_time": "12:00"})
-say(montage.memory("second")["about"] == "Канал про кино", "сохранение без поля «О чём канал» его не стирает")
+say(writing.memory("second")["about"] == "Канал про кино", "сохранение без поля «О чём канал» его не стирает")
 forget = webui.COMMANDS["montage-forget"]
 res = forget({"template": "rusorama"})
-mem = montage.memory("rusorama")
+mem = writing.memory("rusorama")
 say(res.get("ok") and not mem["accepted"] and not mem["rejected"],
     f"«Очистить память» из окна: {res.get('message')}")
 say(forget({"template": "нет-такого"}).get("ok") is False, "чужое имя шаблона — отказ")

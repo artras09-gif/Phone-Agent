@@ -298,7 +298,7 @@ print("\n--- судья темы, когда модель думает вслу�
 запросы = []
 
 
-def fake_completion(model, messages, max_tokens, temperature, timeout, kind=None):
+def fake_completion(model, messages, max_tokens, temperature, timeout, kind=None, think=None):
     запросы.append(max_tokens)
     if max_tokens < 100:            # первый, тесный запрос — не успел
         return {"choices": [{"finish_reason": "length", "message": {

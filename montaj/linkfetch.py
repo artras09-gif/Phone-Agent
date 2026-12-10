@@ -543,7 +543,7 @@ def fetch(url, outdir, say=None, probe=False):
                 # забираем из его профиля свежие cookies невидимо и сразу ещё раз.
                 relogged = True
                 try:
-                    import iglogin
+                    from . import iglogin
 
                     if iglogin.refresh():
                         notes.append("обновил вход в Instagram")

@@ -31,7 +31,7 @@ socket.create_connection = no_net
 socket.getaddrinfo = no_net
 
 import bundled    # noqa: E402
-import linkfetch  # noqa: E402
+from montaj import linkfetch  # noqa: E402
 
 ok = True
 

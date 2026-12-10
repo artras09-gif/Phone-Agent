@@ -2241,7 +2241,7 @@ EXPAND_PROMPT = (
 )
 
 
-def ask_text(prompt, max_tokens, temperature, timeout, model=None):
+def ask_text(prompt, max_tokens, temperature, timeout, model=None, think=None):
     """Текстовый вопрос модели — без картинки. Возвращает текст ответа.
 
     Одно место на все текстовые вопросы (судья темы, разворот темы), и
@@ -2251,6 +2251,8 @@ def ask_text(prompt, max_tokens, temperature, timeout, model=None):
     только `content` со своим крошечным запасом (4 токена у судьи!) — и на
     `deepseek-flash` судья отвечал «нет» ВСЕГДА. Молча: вкусы при этом
     отсекали вообще всё, а по журналу это выглядело как «ничего не подошло».
+
+    `think` — оставить размышление (см. `_completion`); монтаж пишет тексты с ним.
     """
     if model is None:
         ok, model = available()
@@ -2262,11 +2264,11 @@ def ask_text(prompt, max_tokens, temperature, timeout, model=None):
     # размышлении и снова лишний запрос. Поймано проверкой.
     room = max(max_tokens * 6, 1200) if model in _NEEDS_ROOM else max_tokens
     messages = [{"role": "user", "content": prompt}]
-    res = _completion(model, messages, room, temperature, timeout)
+    res = _completion(model, messages, room, temperature, timeout, think=think)
     if _thought_too_long(res):
         _NEEDS_ROOM.add(model)
         res = _completion(model, messages, max(room * 6, 1200), temperature,
-                          timeout)
+                          timeout, think=think)
     try:
         return _answer_of(res)
     except VisionError:

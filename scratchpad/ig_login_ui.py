@@ -20,8 +20,8 @@ import config  # noqa: E402
 tmp = tempfile.mkdtemp(prefix="pa_iglogin_")
 config.BASE = tmp
 
-import iglogin    # noqa: E402
-import linkfetch  # noqa: E402
+from montaj import iglogin    # noqa: E402
+from montaj import linkfetch  # noqa: E402
 import webui      # noqa: E402
 
 ok = True

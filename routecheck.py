@@ -63,7 +63,7 @@ def probe_clip():
     path = os.path.join(os.path.dirname(config.QUEUE_DIR), "analytics", NAME)
     if os.path.exists(path) and os.path.getsize(path) > 10_000:
         return path
-    import linkfetch
+    from montaj import linkfetch
     ffmpeg = linkfetch.ffmpeg_tools()[0]
     os.makedirs(os.path.dirname(path), exist_ok=True)
     subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
