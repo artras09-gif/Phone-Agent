@@ -1843,6 +1843,19 @@ EXTRA_FIELDS = """
   Например, для темы «монтаж»: урок монтажа, таймлайн видеоредактора на
   экране, разбор «до и после» — true; обычный ролик с переходами — false"""
 
+# Портрет канала вместо темы (2026-12-11, `interests.portrait`): тема из трёх
+# слов широка, и под «монтаж» шли все уроки CapCut подряд, хотя постили
+# разборы аниме. Число, а не да/нет: порог «смотреть» и порог «брать
+# ссылку» разные (`config.SIMILAR_WATCH`, `config.LINK_MIN_SIMILAR`).
+SIMILAR_FIELD = """
+- похоже: целое число 0-10 — насколько видео похоже на ролики канала, для
+  которого мы ищем идеи. Канал: {portrait}{unlike}
+  10 — такой ролик мог бы выйти на этом канале; 5 — та же область, но
+  другое; 0 — совсем про другое. Сравнивай смысл и тему, а не то, как
+  ролик снят или смонтирован"""
+SIMILAR_UNLIKE = """
+  Не похоже на канал, хотя рядом: {unlike}"""
+
 # «Не смотреть» из вкусов — в том же запросе. Подсказка про нейросети
 # добавляется, только если человек вписал их в запрет: иначе это лишний
 # текст в каждом запросе.
@@ -1929,7 +1942,7 @@ def frame_questions():
 
 
 def describe_frame(png_bytes, caption="", author="", music="", shrink=None,
-                   topics="", banned=""):
+                   topics="", banned="", portrait=None):
     """Разбор кадра ленты. Подпись под роликом, если её удалось прочитать,
     идёт в тот же запрос: текст и картинка дополняют друг друга.
 
@@ -1937,15 +1950,26 @@ def describe_frame(png_bytes, caption="", author="", music="", shrink=None,
     отвечает, подходит ли ролик (`по_теме`), и в ленте ли мы (`лента`) —
     без второго запроса. Иначе темы судит `judge_topic` по описанию.
 
+    portrait — портрет канала (`interests.portrait`: {"портрет", "не_похоже"}).
+    Есть — вместо «по теме» модель ставит сходство 0-10 (`похоже`), а
+    `по_теме` выводится из него порогом `config.SIMILAR_WATCH`.
+
     Возвращает dict (с ключом 'сырой', если ответ не разобрался).
     """
     prompt = CONTENT_PROMPT.replace("{example}", EXAMPLE_THEME).replace(
         "{categories}", ", ".join(CATEGORIES))
     asked = frame_questions()
+    portrait = portrait if (portrait or {}).get("портрет") else None
     if asked:
         extra_fields = FEED_FIELD
         example_tail = ', "лента": true, "экран": "лента"}'
-        if topics:
+        if portrait:
+            unlike = str(portrait.get("не_похоже") or "").strip()
+            extra_fields = SIMILAR_FIELD.format(
+                portrait=str(portrait["портрет"]).strip(),
+                unlike=SIMILAR_UNLIKE.format(unlike=unlike) if unlike else "") + extra_fields
+            example_tail = ', "похоже": 2, "лента": true, "экран": "лента"}'
+        elif topics:
             extra_fields = EXTRA_FIELDS.format(topics=topics) + extra_fields
             example_tail = ', "по_теме": false, "лента": true, "экран": "лента"}'
         if banned:
@@ -1965,7 +1989,8 @@ def describe_frame(png_bytes, caption="", author="", music="", shrink=None,
     # Ответ короткий намеренно: генерация текста — самая дорогая часть
     # запроса, а пока модель думает, неинтересный ролик висит на экране.
     text = ask(png_bytes, prompt, system=CONTENT_SYSTEM,
-               max_tokens=185 if asked else 120, temperature=0.1, shrink=shrink)
+               max_tokens=(195 if portrait else 185) if asked else 120,
+               temperature=0.1, shrink=shrink)
     # Перезагрузка внутри ask() не помогла (или её придержал таймаут) —
     # честно говорим «не разобрал» вместо строки из «?» в теме и в базе.
     if looks_degenerate(text):
@@ -2011,6 +2036,18 @@ def describe_frame(png_bytes, caption="", author="", music="", shrink=None,
             data[key] = value
         else:
             data.pop(key, None)
+    # Сходство с каналом: только целое 0-10 и только если спрашивали. Из него
+    # же `по_теме` — дальше вердикт, лайк и «настройка ленты» работают как с
+    # темой, ничего в них не меняя.
+    similar = data.pop("похоже", None)
+    if asked and portrait:
+        try:
+            similar = int(round(float(str(similar).strip())))
+        except (TypeError, ValueError):
+            similar = None
+        if similar is not None and 0 <= similar <= 10:
+            data["похоже"] = similar
+            data["по_теме"] = similar >= config.SIMILAR_WATCH
     if asked and "экран" in data:
         data["экран"] = screen_kind(data["экран"])
     else:
@@ -2273,6 +2310,46 @@ def ask_text(prompt, max_tokens, temperature, timeout, model=None, think=None):
         return _answer_of(res)
     except VisionError:
         return ""
+
+
+PORTRAIT_PROMPT = """Вот подписи последних постов одного канала коротких видео (свежие сверху):
+{posts}
+{rated}
+Опиши этот канал так, чтобы по описанию можно было отличить «наш» ролик в
+ленте от чужого: о чём ролики, про кого, в каком жанре и подаче. Называй
+конкретные произведения, персонажей, темы, если они повторяются.
+Отдельно — чего на канале НЕТ, хотя легко спутать: другая подача или жанр
+на соседнюю тему. Ролик в той же подаче про другое произведение или героя —
+наш, его в «не похоже» не пиши. Сами посты канала туда тоже не пиши.
+
+Ответ — JSON без markdown:
+{{"портрет": "до 350 знаков", "не_похоже": "до 200 знаков"}}"""
+PORTRAIT_LIKED = "\nВладелец канала отметил как ПОДХОДЯЩИЕ найденные ролики:\n{items}\n"
+PORTRAIT_DISLIKED = "\nИ как НЕПОДХОДЯЩИЕ (это в «не похоже»):\n{items}\n"
+
+
+def build_portrait(posts, liked=(), disliked=(), timeout=90):
+    """Портрет канала по подписям постов: {"портрет", "не_похоже"} или None.
+
+    Строится текстовым вопросом раз на набор постов (`interests.portrait`
+    хранит его до новой публикации), поэтому в ленте он ничего не стоит.
+    Проверено 2026-12-11 на 74eed241: «научно-популярный разбор аниме —
+    Магическая битва, Истребитель демонов, Ванпанчмен; что если…» за 2-3 с.
+    """
+    if not posts:
+        return None
+    rated = ""
+    if liked:
+        rated += PORTRAIT_LIKED.format(items="\n".join("- " + x for x in liked))
+    if disliked:
+        rated += PORTRAIT_DISLIKED.format(items="\n".join("- " + x for x in disliked))
+    text = ask_text(PORTRAIT_PROMPT.format(
+        posts="\n".join("- " + p for p in posts), rated=rated), 600, 0.3, timeout)
+    data = _json_from(text or "")
+    if not isinstance(data, dict) or not str(data.get("портрет") or "").strip():
+        return None
+    return {"портрет": str(data["портрет"]).strip()[:500],
+            "не_похоже": str(data.get("не_похоже") or "").strip()[:300]}
 
 
 def expand_topic(topic, timeout=60):

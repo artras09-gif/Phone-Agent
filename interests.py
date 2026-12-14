@@ -393,6 +393,21 @@ def _topic_matches(frame, want, expansions=None, judge=None):
     return False, "тема не из списка: " + ", ".join(f"«{t}»" for t in wanted)
 
 
+def _similar_matches(frame):
+    """«По теме» по сходству с постами канала (`vision.SIMILAR_FIELD`).
+
+    Сходства нет (модель не ответила числом) — не совпало: досмотр и лайк
+    учат ленту, а учить её наугад нельзя. Судью по старой теме тут не зовём:
+    тема и устаревает раньше всего (жалоба 2026-12-11).
+    """
+    n = frame.get("похоже")
+    if isinstance(n, bool) or not isinstance(n, int):
+        return False, "сходство с постами не оценено"
+    if n >= config.SIMILAR_WATCH:
+        return True, f"похоже на посты {n}/10"
+    return False, f"не похоже на посты ({n}/10)"
+
+
 def _confirm_topic(frame, wanted, judge):
     """Подтвердить «по теме» судьёй по описанию. Тема, False или None (не смог)."""
     theme = str(frame.get("тема", "")).strip()
@@ -445,11 +460,17 @@ def _is_ad(frame):
 def matched_none(taste):
     """Пустая карта совпадений: заданные условия есть, но их не смотрели."""
     return {key: False for key, field in (("язык", "язык"), ("тема", "тема"))
-            if taste.get(field, "")}
+            if taste.get(field, "") or (key == "тема" and taste.get("портрет"))}
 
 
 def topic_key(taste):
-    """Тема в виде ключа для базы: «Коты,  кулинария» == «коты, кулинария»."""
+    """Тема в виде ключа для базы: «Коты,  кулинария» == «коты, кулинария».
+
+    С портретом канала — свой ключ: отметки «по теме» по старой теме к
+    сходству с постами не относятся, и `tuning` считает их заново.
+    """
+    if taste.get("портрет"):
+        return "портрет канала"
     return ", ".join(topics(taste))
 
 
@@ -467,6 +488,8 @@ def tuning(app, taste=None, rows=None):
     """
     taste = taste or load()
     behaviour = taste["поведение"]
+    # Портрет канала (`portrait`) судит «по теме» вместо темы.
+    has_topic = bool(taste.get("тема") or taste.get("портрет"))
     window = int(behaviour.get("окно_настройки", 40) or 40)
     if rows is None:
         try:
@@ -482,11 +505,11 @@ def tuning(app, taste=None, rows=None):
                   if wanted and len(known_lang) >= 10 else None)
     known_topic = [t for _, t in rows if t in (0, 1, True, False)]
     topic_share = (sum(1 for t in known_topic if t) / len(known_topic)
-                   if taste.get("тема") and len(known_topic) >= 10 else None)
+                   if has_topic and len(known_topic) >= 10 else None)
 
     need = float(behaviour.get("язык_настроен_доля", 0.6) or 0.6)
-    if not wanted or not taste.get("тема"):
-        stage = "тема" if taste.get("тема") else "язык"
+    if not wanted or not has_topic:
+        stage = "тема" if has_topic else "язык"
     else:
         stage = "тема" if (lang_share is not None and lang_share >= need) else "язык"
 
@@ -498,15 +521,15 @@ def tuning(app, taste=None, rows=None):
     if wanted:
         parts.append(f"язык {'/'.join(wanted)} " + (
             f"{lang_share:.0%}" if lang_share is not None else "пока мало данных"))
-    if taste.get("тема"):
-        parts.append("тема " + (f"{topic_share:.0%}" if topic_share is not None
+    if has_topic:
+        parts.append(("похожее на посты " if taste.get("портрет") else "тема ") + (f"{topic_share:.0%}" if topic_share is not None
                                 else "пока мало данных"))
-    if stage == "язык" and wanted and taste.get("тема"):
+    if stage == "язык" and wanted and has_topic:
         verdict = "учу язык: свой язык без темы смотрю вполглаза"
-    elif wanted and taste.get("тема"):
+    elif wanted and has_topic:
         verdict = "язык настроен — упор на тему"
     else:
-        verdict = "упор на тему" if taste.get("тема") else "упор на язык"
+        verdict = "упор на тему" if has_topic else "упор на язык"
     if boost > 1:
         verdict += f", тема редкая — лайк x{boost:g}"
     text = (", ".join(parts) + f" (по {len(rows)} роликам) — " + verdict) if parts else verdict
@@ -538,6 +561,9 @@ def classify(frame, taste=None, expansions=None, judge=None, tuned=None):
     taste = taste or load()
     want_lang = taste.get("язык", "")
     want_topic = taste.get("тема", "")
+    # Портрет канала (`portrait`) заменяет тему: «по теме» — это «похоже на
+    # то, что постим», а не совпадение с фразой из настроек.
+    by_posts = bool(taste.get("портрет"))
 
     # Реклама листается сразу, независимо от темы и языка. Досматривать её
     # незачем: интереса она не отражает, а лента считает досмотр сигналом
@@ -558,7 +584,11 @@ def classify(frame, taste=None, expansions=None, judge=None, tuned=None):
         ok, note = _lang_matches(frame, want_lang)
         matched["язык"] = ok
         (hits if ok else misses).append(note)
-    if want_topic:
+    if by_posts:
+        ok, note = _similar_matches(frame)
+        matched["тема"] = ok
+        (hits if ok else misses).append(note)
+    elif want_topic:
         ok, note = _topic_matches(frame, want_topic, expansions, judge)
         matched["тема"] = ok
         (hits if ok else misses).append(note)
@@ -566,7 +596,7 @@ def classify(frame, taste=None, expansions=None, judge=None, tuned=None):
     # Причины уже написаны целиком («тема не «кулинария»», «язык ru, а нужен
     # en»), приставку «не» здесь не добавляем: раньше выходило «не язык «ru»»,
     # и это читалось как «язык не распознан».
-    if want_topic:
+    if want_topic or by_posts:
         matched["этап"] = stage
         if matched.get("тема") and boost > 1:
             matched["усиление"] = boost
@@ -680,6 +710,97 @@ def like_probability(verdict, taste=None, matched=None):
     if verdict == "нейтрально" and matched.get("тема"):
         return full * float(taste["поведение"].get("лайк_теме_без_языка", 0.5))
     return 0.0
+
+
+# ------------------------------------------------- портрет канала
+
+# Меньше постов — портрета нет, работает тема, как раньше: по одной-двум
+# подписям канал не описать (новый телефон, первые пробные посты).
+PORTRAIT_MIN_POSTS = 3
+
+
+def _clean_post(text):
+    """Подпись поста без ссылок и хэштегов, в одну строку."""
+    text = re.sub(r"https?://\S+|t\.me/\S+|#\S+", " ", str(text or ""))
+    return re.sub(r"\s+", " ", text).strip()[:220]
+
+
+def portrait_posts():
+    """Подписи последних РАЗНЫХ постов этого телефона для портрета.
+
+    Один пост уходит в три сети тремя задачами — повторы по началу текста
+    выкидываем. Пробные подписи вроде «ывпвапавп» (без пробела, короче 15
+    знаков) — тоже: канал они не описывают.
+    """
+    import jobs
+
+    out, seen = [], set()
+    for caption in jobs.recent_posts(config.PORTRAIT_DAYS):
+        text = _clean_post(caption)
+        key = text[:60].lower()
+        if len(text) < 15 or " " not in text or key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+        if len(out) >= config.PORTRAIT_POSTS:
+            break
+    return out
+
+
+def portrait_path():
+    return os.path.join(os.path.dirname(config.INTERESTS), "portrait.json")
+
+
+def portrait():
+    """Портрет канала этого телефона: {"портрет", "не_похоже", ...} или None.
+
+    Зачем (2026-12-11, «хочу, чтобы смотрел такие же видео, какие я пощу»):
+    тема в настройках устаревает — на 74eed241 стояло «монтаж, моушендизайн»,
+    а постились разборы аниме, и в ссылки шли уроки CapCut. Портрет строится
+    моделью по последним постам и оценкам 👍/👎 в подборке ссылок и лежит в
+    `portrait.json` рядом с interests.json. Пересобирается, только когда
+    поменялись посты или оценки, — то есть после публикации, не каждую сессию.
+    Модель не ответила — берём прежний портрет: старый лучше, чем никакого.
+    """
+    import hashlib
+
+    import jobs
+    import vision
+
+    posts = portrait_posts()
+    if len(posts) < PORTRAIT_MIN_POSTS:
+        return None
+    liked = [x for x in (_clean_post(c)[:160] for c in jobs.rated_links(1)) if x]
+    disliked = [x for x in (_clean_post(c)[:160] for c in jobs.rated_links(-1)) if x]
+    key = hashlib.sha1(json.dumps([posts, liked, disliked], ensure_ascii=False)
+                       .encode("utf-8")).hexdigest()
+
+    path = portrait_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            cached = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        cached = None
+    if not (isinstance(cached, dict) and cached.get("портрет")):
+        cached = None
+    if cached and cached.get("ключ") == key:
+        return cached
+
+    try:
+        built = vision.build_portrait(posts, liked, disliked)
+    except Exception:
+        built = None
+    if not built:
+        return cached
+    built.update({"ключ": key, "постов": len(posts), "👍": len(liked), "👎": len(disliked)})
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(built, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return built
 
 
 # ------------------------------------------------------------- диалог

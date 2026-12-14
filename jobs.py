@@ -134,7 +134,9 @@ MIGRATIONS = {
              # путь к файлу рядом с видео. Пусто — без обложки, как раньше.
              ("cover", "TEXT DEFAULT ''")],
     "events": [("device", "TEXT DEFAULT ''")],
-    "links": [("sent", "REAL DEFAULT 0")],
+    # rating — оценка кнопкой в подборке (2026-12-11): 1 👍, -1 👎, 0 — нет.
+    # По ним уточняется портрет канала (`interests.portrait`).
+    "links": [("sent", "REAL DEFAULT 0"), ("rating", "INTEGER DEFAULT 0")],
     # Кнопки под «✅ готово» (2026-11-27, «оставь возможность перегенерировать,
     # если мне не заходит»): variants — другие заголовки от модели (JSON),
     # pick — заголовок, выбранный кнопкой для перемонтажа ('' — пишет модель).
@@ -773,6 +775,36 @@ def set_verdict(frame, verdict, skipped, on_topic=None, topic_key=""):
         con.execute("UPDATE content SET verdict=?, skipped=?, rules=?, on_topic=?, "
                     "topic_key=? WHERE frame=?",
                     (verdict, 1 if skipped else 0, RULES, topic, topic_key, frame))
+
+
+def rate_link(link_id, value):
+    """Оценка ссылки кнопкой 👍/👎: 1, -1 или 0 (снять). True — нашлась."""
+    with connect() as con:
+        cur = con.execute("UPDATE links SET rating=? WHERE id=?",
+                          (max(-1, min(1, int(value))), int(link_id)))
+        return cur.rowcount > 0
+
+
+def rated_links(value, limit=10):
+    """Подписи ссылок, оценённых `value` (1 или -1), свежие первыми."""
+    mine, dev = _mine()
+    with connect() as con:
+        return [r[0] for r in con.execute(
+            "SELECT caption FROM links WHERE rating=? AND caption!=''" + mine
+            + " ORDER BY at DESC LIMIT ?", (int(value),) + dev + (int(limit),))]
+
+
+def recent_posts(days, limit=200):
+    """Подписи опубликованного с ЭТОГО телефона за `days` дней, свежие первыми.
+
+    Только свой телефон, без общих строк: портрет канала у каждого телефона
+    свой, а пустой `device` бывает у задач ещё до разделения на телефоны.
+    """
+    with connect() as con:
+        return [r[0] for r in con.execute(
+            "SELECT caption FROM jobs WHERE status='done' AND device=? AND done_at>=? "
+            "ORDER BY done_at DESC LIMIT ?",
+            (DEVICE, time.time() - days * 86400, int(limit)))]
 
 
 def recent_feed(app, limit=40, days=14, topic=None):

@@ -1020,6 +1020,9 @@ def _look_and_decide(state, app, index, taste, log):
     и что совпало, и сколько уже потрачено на решение, а цикл получает
     готовое число и просто досыпает остаток.
     """
+    # Сходство с постами канала — только этого ролика: от него зависит,
+    # заберём ли ссылку (`_save_link`). Не разобрали — не знаем.
+    state["similar"] = None
     if state["blind"]:
         abort.sleep(interests.peek_seconds(taste))
         return None, False, None
@@ -1062,7 +1065,8 @@ def _look_and_decide(state, app, index, taste, log):
         # десятки секунд, когда облако тормозит).
         data = abort.call(vision.describe_frame, png, caption, author, music,
                           shrink=shrink, topics=(taste or {}).get("тема", ""),
-                          banned=(taste or {}).get("не_смотреть", ""))
+                          banned=(taste or {}).get("не_смотреть", ""),
+                          portrait=(taste or {}).get("портрет"))
     except vision.VisionError as e:
         state["blind"] = True
         log.append(f"  решения по теме отключены: {str(e)[:80]}")
@@ -1111,6 +1115,7 @@ def _look_and_decide(state, app, index, taste, log):
 
     phases["модель"] = time.time() - mark_at
     mark_at = time.time()
+    state["similar"] = data.get("похоже")
     jobs.add_content(state["id"], app, path, data)
     vision.drop_frame(path)          # всё нужное из кадра уже в базе
     phases["база"] = time.time() - mark_at
@@ -2043,6 +2048,18 @@ def _save_link(state, cfg, w, h, log, app):
       `recipes.json`. Держится это не на вере в координаты, а на проверках
       после каждого тапа: не открылся лист — откат, нет строки поиска — откат.
     """
+    # Ссылка — только на то, что почти как наши посты (2026-12-11: в
+    # подборку шли уроки CapCut и «серёжки-пирсинг»). Лайк ставится и
+    # пониже порога — так лента учится; ссылка нужна для дела.
+    if state.get("portrait"):
+        similar = state.get("similar")
+        if similar is None:
+            log.append("  ссылку не беру: сходство с постами не оценено")
+            return False
+        if similar < config.LINK_MIN_SIMILAR:
+            log.append(f"  ссылку не беру: похоже на посты {similar}/10, "
+                       f"нужно от {config.LINK_MIN_SIMILAR}")
+            return False
     by_point = bool(cfg.get("share_point"))
     if not (cfg.get("share_selectors") or by_point):
         log.append("  ссылку не беру: для этой ленты не заведено, как её брать")
@@ -2531,6 +2548,18 @@ def browse(app="tiktok", duration=None, keep_open=False):
         deadline = time.time() + duration
         watched = likes = skipped_by_taste = saved_links = 0
         taste = interests.load()
+        # Портрет канала по последним постам (2026-12-11): с ним «по теме» —
+        # это «похоже на то, что постим», а не фраза из настроек. Нет постов
+        # или облака — портрета нет, всё по теме, как раньше.
+        if vision.frame_questions():
+            try:
+                taste["портрет"] = interests.portrait()
+            except Exception as e:
+                log.append(f"портрет канала не собрался: {str(e)[:80]}")
+            if taste.get("портрет"):
+                log.append(f"ищу похожее на свои посты "
+                           f"({taste['портрет'].get('постов', '?')}): "
+                           f"{taste['портрет']['портрет'][:160]}")
 
         # Поток кадров, если он выбран: даёт кадр за 0.09 с вместо 0.6-1.6 с.
         if config.FRAME_SOURCE == "stream":
@@ -2562,7 +2591,8 @@ def browse(app="tiktok", duration=None, keep_open=False):
                  # если модель отвалится посреди сессии
                  "expansions": interests.ensure_expansion(
                      taste["тема"], vision.expand_topic),
-                 "stream": feed, "shrink": shrink}
+                 "stream": feed, "shrink": shrink,
+                 "portrait": bool(taste.get("портрет")), "similar": None}
         # На каком экране (activity) живёт лента — чтобы в тупике отличить
         # «окно поверх ленты» от «ушли на другой экран приложения».
         state["feed_activity"] = adb.current_app()[1]

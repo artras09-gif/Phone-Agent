@@ -1399,7 +1399,7 @@ def _plural(n, one, few, many):
     return many
 
 
-def _link_block(row):
+def _link_block(row, n=None):
     """Одна ссылка в том виде, в каком её читают с телефона.
 
     Адрес последней строкой: так он виден целиком и по нему удобно попасть
@@ -1419,6 +1419,8 @@ def _link_block(row):
     if row["app"] and row["app"] != "tiktok":
         parts.append(row["app"])
     head = " · ".join(parts) or "ссылка"
+    if n is not None:
+        head = f"{n}. {head}"
 
     block = [head]
     caption = (row["caption"] or "").replace("\n", " ").strip()
@@ -1443,23 +1445,85 @@ def _send_links(rows, title, mark, to=None):
         return False
 
     count = f"{len(rows)} {_plural(len(rows), 'ролик', 'ролика', 'роликов')}"
-    parts, buf = [], [f"{title} — {count}"]
-    for row in rows:
-        piece = _link_block(row)
+    # Под каждой частью — 👍/👎 на её ссылки по номерам (2026-12-11): по
+    # оценкам уточняется портрет канала, и в ленте ищется больше нужного.
+    parts, buf, marks = [], [f"{title} — {count}\n👍/👎 под сообщением — "
+                             "подходит ли ролик для канала"], []
+    for n, row in enumerate(rows, 1):
+        piece = _link_block(row, n)
         if sum(len(x) + 2 for x in buf) + len(piece) > 3500:
-            parts.append("\n\n".join(buf))
-            buf = []
+            parts.append(("\n\n".join(buf), _rate_markup(marks)))
+            buf, marks = [], []
         buf.append(piece)
+        marks.append((n, row["id"], _row_rating(row)))
     if buf:
-        parts.append("\n\n".join(buf))
+        parts.append(("\n\n".join(buf), _rate_markup(marks)))
 
     ok = True
     for chat, thread in (to or [(None, None)]):
-        for part in parts:
-            ok = send(part, preview=False, chat_id=chat, thread=thread) and ok
+        for part, markup in parts:
+            ok = send(part, preview=False, chat_id=chat, thread=thread,
+                      markup=markup) and ok
     if ok and mark:
         jobs.mark_links_sent([row["id"] for row in rows])
     return ok
+
+
+def _row_rating(row):
+    try:
+        return int(row["rating"] or 0)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0
+
+
+def _rate_markup(marks):
+    """Кнопки оценки: по две ссылки в ряд — «👍 1» «👎 1» «👍 2» «👎 2».
+
+    Выбранная оценка помечена галочкой. Нажать её ещё раз — снять.
+    """
+    if not marks:
+        return None
+    buttons = []
+    for n, link_id, rating in marks:
+        buttons += [{"text": ("✅" if rating == 1 else "") + f"👍 {n}",
+                     "callback_data": f"lk:{link_id}:1:{n}"},
+                    {"text": ("✅" if rating == -1 else "") + f"👎 {n}",
+                     "callback_data": f"lk:{link_id}:-1:{n}"}]
+    rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+    return json.dumps({"inline_keyboard": rows}, ensure_ascii=False)
+
+
+def _rate_button(cq, data, chat_id, message_id):
+    """Нажата 👍/👎 под подборкой ссылок. Текст всплывашки."""
+    try:
+        _, link_id, value, _n = data.split(":")
+        link_id, value = int(link_id), int(value)
+    except ValueError:
+        return ""
+    keyboard = ((cq.get("message") or {}).get("reply_markup") or {}).get("inline_keyboard") or []
+    # Повторное нажатие той же оценки — снять её.
+    was = next((b for row in keyboard for b in row
+                if b.get("callback_data") == data and b.get("text", "").startswith("✅")), None)
+    if was is not None:
+        value = 0
+    if not jobs.rate_link(link_id, value):
+        return "этой ссылки уже нет"
+    prefix = f"lk:{link_id}:"
+    for row in keyboard:
+        for b in row:
+            cb = str(b.get("callback_data") or "")
+            if not cb.startswith(prefix):
+                continue
+            text = str(b.get("text") or "").lstrip("✅")
+            mine = cb.split(":")[2] == str(value)
+            b["text"] = ("✅" if mine and value else "") + text
+    _call("editMessageReplyMarkup",
+          {"chat_id": chat_id, "message_id": message_id,
+           "reply_markup": json.dumps({"inline_keyboard": keyboard}, ensure_ascii=False)},
+          timeout=20)
+    return {1: "👍 запомнил — буду искать похожее",
+            -1: "👎 запомнил — учту, чтобы такое не попадалось",
+            0: "оценка снята"}[value]
 
 
 def _cmd_links(text):
@@ -3250,6 +3314,12 @@ def _handle_callback(cq):
         return
     if data.startswith("s:"):
         _stats_button(cq, data, chat_id, message_id, group, thread)
+        return
+    if data.startswith("lk:"):
+        # 👍/👎 под подборкой ссылок — уточняют портрет канала.
+        _call("answerCallbackQuery", {"callback_query_id": cq.get("id", ""),
+                                      "text": _rate_button(cq, data, chat_id, message_id)},
+              timeout=10)
         return
     if data.startswith("m:"):
         # Под «✅ готово» монтажа: одобрить или переделать заголовок, описание, всё.
