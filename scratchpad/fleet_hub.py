@@ -108,7 +108,7 @@ fleet.control_path = lambda s: os.path.join({CONTROL!r}, s + ".json")
 fleet.stop_path = lambda s: os.path.join({CONTROL!r}, s + ".stop")
 fleet.child_command = lambda serial: [sys.executable, {STUB!r}]
 os.environ["HUB_TEST_CONTROL"] = {CONTROL!r}
-adb.devices = lambda: [("PHONE_A", "device"), ("PHONE_B", "device")]
+adb.devices = lambda strict=False: [("PHONE_A", "device"), ("PHONE_B", "device")]
 adb.raw = lambda *a, **k: ("Модель " + a[1][-1]) if a and a[0] == "-s" else ""
 webui.HUB_EVERY = 0.5
 webui.run(port={PORT}, open_browser=False)

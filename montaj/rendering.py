@@ -74,10 +74,18 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
         try:
             people = framing.in_crop(f.get("faces") or [], meta, crop)
             main = framing.in_crop([f["main"]], meta, crop) if f.get("main") and not people else []
-            by_frame.append({"at": float(f["at"]), "faces": people, "main": main[0] if main else ()})
+            words = [t for t in framing.in_crop(f.get("text") or [], meta, crop) if t[3] - t[1] > 0.01]
+            by_frame.append({"at": float(f["at"]), "faces": people, "main": main[0] if main else (),
+                             "text": words})
         except (TypeError, ValueError, KeyError, IndexError):
             continue
     mains = [f["main"] for f in by_frame if f["main"]]
+    cut_memo = []
+
+    def cuts():                     # склейки — один проход ffmpeg на весь рендер
+        if not cut_memo:
+            cut_memo.append(framing.scene_cuts(src, ffmpeg, meta, crop))
+        return cut_memo[0]
     cw, ch = (crop[0], crop[1]) if crop else (meta["w"], meta["h"])
     vw, vh, vx, vy = placing.fit_video(cw, ch, tpl)
     size, lines = placing.layout_title(title, tpl)
@@ -144,10 +152,8 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
             and window[1] - window[0] > 200):
         placed = framing.place_marks(vy, vh, overlay, faces, *window, part=part, mains=mains)
         layout = [(0.0, placed)]
-        if len(by_frame) > 1:
-            cuts = framing.scene_cuts(src, ffmpeg, meta, crop)
-            if cuts:
-                layout = framing.place_scenes(cuts, by_frame, vy, vh, overlay, *window, part, placed)
+        if len(by_frame) > 1 and cuts():
+            layout = framing.place_scenes(cuts(), by_frame, vy, vh, overlay, *window, part, placed)
         shifted = any(p["y"] != vy for _, p in layout)
         scenes = [(a, p["y"], p["grow"]) for a, p in layout]
         vy = scenes[0][1]
@@ -155,6 +161,16 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
         left = max(p["left"] for _, p in layout)
         hit = any(p["hit"] for _, p in layout)
         blocked = any(p["blocked"] for _, p in layout) or (trim[2] and left > 0)
+    # Чужой текст, что остался на виду, — размыть, пока он на экране (16.12:
+    # «по максимуму лишний текст убирать», где резать нельзя — размыть).
+    # Под плашкой размытие не видно, так что размываем всё, что нашла модель.
+    blurs, too_big = [], 0
+    if tpl["video"].get("blur_text", True) and any(f["text"] for f in by_frame):
+        blurs, too_big = framing.blur_spans(by_frame, cuts() if len(by_frame) > 1 else [],
+                                            meta.get("duration") or 0)
+        if blurs or too_big:
+            left = left if too_big else 0.0       # закрыто всё, кроме слишком больших рамок
+            blocked = blocked and left > 0
     floor = height
     for i, (start, y, (g_t, g_b)) in enumerate(scenes):
         # Сцен несколько — у каждой свои плашки, только в её время.
@@ -214,7 +230,20 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
     src_chain = (f"scale={meta['w']}:{meta['h']}:flags=lanczos,setsar=1,"
                  f"crop={crop[0]}:{crop[1]}:{crop[2]}:{crop[3]}," if crop else "")
     graph = [f"color=c={_color(tpl.get('background', '#000000'))}:s={width}x{height}:r={fps}[bg]",
-             f"[0:v]{src_chain}scale={vw}:{vh}:flags=lanczos,setsar=1,fps={fps}[v]",
+             f"[0:v]{src_chain}scale={vw}:{vh}:flags=lanczos,setsar=1,fps={fps}"
+             + ("[v]" if not blurs else f",split={len(blurs) + 1}[r0]"
+                + "".join(f"[c{i}]" for i in range(len(blurs))))]
+    for i, (x1, y1, x2, y2, a, b) in enumerate(blurs):
+        # Кусок ролика под надписью — размытой копией поверх, только в её время.
+        bx, by = int(x1 * vw) // 2 * 2, int(y1 * vh) // 2 * 2
+        bw = max(8, (int(x2 * vw) - bx) // 2 * 2)
+        bh = max(8, (int(y2 * vh) - by) // 2 * 2)
+        bw, bh = min(bw, vw - bx), min(bh, vh - by)
+        sigma = max(4, min(24, bh // 3))
+        graph += [f"[c{i}]crop={bw}:{bh}:{bx}:{by},gblur=sigma={sigma}:steps=3[k{i}]",
+                  f"[r{i}][k{i}]overlay=x={bx}:y={by}:enable='between(t,{a:.2f},{b:.2f})'"
+                  + ("[v]" if i + 1 == len(blurs) else f"[r{i + 1}]")]
+    graph += [
              f"[bg][v]overlay=x={vx}:y={ypos}:shortest=1" + "".join("," + p for p in plates) + "[s0]"]
     inputs = ["-i", src]
     last = "s0"
@@ -255,7 +284,7 @@ def render(src, title, tpl, out, tools, meta=None, cap_mb=None, hint=None, marks
     return {"size": size, "lines": lines, "video": (vw, vh, vx, vy), "meta": meta,
             "crop": crop, "plates": len(plates), "shifted": shifted, "trim": trim[:2],
             "text_left": round(left, 1), "blocked": blocked, "face_hit": hit,
-            "subs": len(pieces), "subs_at": sub_at, "scenes": len(scenes)}
+            "subs": len(pieces), "subs_at": sub_at, "scenes": len(scenes), "blurs": blurs}
 
 
 def layout_note(info):

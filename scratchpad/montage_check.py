@@ -151,6 +151,18 @@ box = framing.content_box(frames_like(range(40, 50), (55, 170), shot_cols=(0, 70
 say(box is not None and (box[0], box[2]) == (0, SW - 1),
     f"чёрное только с одного боку (ночь) — ширину не режем: {box}")
 say(framing.content_box(frames_like([], (0, SH)), SW, SH) is None, "съёмка на весь кадр — резать нечего")
+# 16.12: высокие сцены (2 кадра из 7) с чужой надписью над картинкой и лишним низом.
+mixed = frames_like([], (60, 170), count=7)
+for k in (2, 5):
+    fr = bytearray(frames_like(range(30, 40), (45, 205), count=k + 1)[k])
+    mixed[k] = bytes(fr)
+box = framing.content_box(mixed, SW, SH)
+say(box and 60 <= box[1] <= 62 and 167 <= box[3] <= 169,
+    f"сцены разной высоты — окно по общей для всех части, надпись и низ высоких сцен срезаны: {box}")
+apart = frames_like([], (20, 120), count=4) + [frames_like([], (100, 210), count=k + 1)[k] for k in range(3)]
+box = framing.content_box(apart, SW, SH)
+say(box and box[1] <= 22 and box[3] >= 207,
+    f"сцены в разных местах кадра — общей части мало, полоса как раньше: {box}")
 say(framing.content_box(frames_like(range(60, 72), (0, 0)), SW, SH) is None,
     "одни неподвижные буквы — съёмки не нашёл, не режу")
 
@@ -271,10 +283,37 @@ per_frame = {b"G0": {"text": [], "faces": [[30, 10, 50, 25]], "main": [[0, 20, 1
              b"G1": {"text": [], "faces": [], "main": [64, 66, 80, 74]},
              b"G2": {"text": [], "faces": [], "main": "голубь"}}
 got = framing.marks_hint([shot(b"G0", 1.25), shot(b"G1", 8.1), shot(b"G2", 9.3)])
-say(got["by_frame"] == [{"at": 1.25, "faces": [[0.3, 0.1, 0.5, 0.25]], "main": [0.0, 0.2, 1.0, 0.9]},
-                        {"at": 8.1, "faces": [], "main": [0.64, 0.66, 0.8, 0.74]},
-                        {"at": 9.3, "faces": [], "main": []}],
+say(got["by_frame"] == [{"at": 1.25, "faces": [[0.3, 0.1, 0.5, 0.25]], "main": [0.0, 0.2, 1.0, 0.9], "text": []},
+                        {"at": 8.1, "faces": [], "main": [0.64, 0.66, 0.8, 0.74], "text": []},
+                        {"at": 9.3, "faces": [], "main": [], "text": []}],
     f"у кадров со временем — лица и главное по кадру (рамка и списком в списке, мусор — пусто): {got['by_frame']}")
+per_frame = {b"H0": {"text": [[10, 40, 90, 46]], "faces": []}, b"H1": {"text": [], "faces": []}}
+got = framing.marks_hint([shot(b"H0", 2.0), shot(b"H1", 6.0)])
+say([f["text"] for f in got["by_frame"]] == [[[0.1, 0.4, 0.9, 0.46]], []],
+    f"у кадра со временем — и его текст: по нему надпись размывается в своё время (16.12)")
+print("2д. Размытие чужого текста (16.12)")
+sub = [0.1, 0.4, 0.9, 0.46]
+bf = [{"at": 2.0, "text": []}, {"at": 6.0, "text": [sub]}, {"at": 10.0, "text": [[0.12, 0.41, 0.88, 0.47]]},
+      {"at": 14.0, "text": []}, {"at": 18.0, "text": [[0, 0, 1, 0.6]]}]
+got = framing.blur_spans(bf, [], 20)
+say(got == ([(0.08, 0.38, 0.92, 0.49, 2.0, 14.0)], 1),
+    f"надпись на двух кадрах подряд — одна рамка с запасом, от кадра без неё до кадра без неё; "
+    f"во весь кадр — не трогаем: {got}")
+got = framing.blur_spans(bf, [4.5, 12.0], 20)
+say(got == ([(0.08, 0.38, 0.92, 0.49, 4.5, 12.0)], 1), f"время надписи — не дальше склеек её сцен: {got}")
+got = framing.blur_spans([{"at": 1, "text": [[0.1, 0.1, 0.3, 0.15]]}, {"at": 3, "text": [[0.6, 0.8, 0.9, 0.85]]}], [], 4)
+say(got == ([(0.08, 0.08, 0.32, 0.17, 0.0, 3), (0.58, 0.78, 0.92, 0.87, 1, 4)], 0),
+    f"разные надписи — каждая своей рамкой; у первого кадра — с начала, у последнего — до конца: {got}")
+got = framing.blur_spans([{"at": 6.0, "text": [[0.1, 0.4, 0.9, 0.46]], "faces": [[0.4, 0.44, 0.6, 0.6]]}], [], 8)
+say(got == ([(0.08, 0.38, 0.92, 0.44, 0.0, 8)], 0), f"лицо под надписью не размывается — рамка подрезана до лица: {got}")
+got = framing.blur_spans([{"at": 2.0, "text": [[0.3, 0.3, 0.5, 0.36]], "faces": [[0.28, 0.25, 0.52, 0.45]]}], [], 8)
+say(got == ([], 1), f"надпись прямо на лице — не трогаем: {got}")
+got = framing.blur_spans([{"at": 2.0, "text": [[0.05, 0.4, 0.3, 0.46], [0.06, 0.47, 0.31, 0.53], [0.33, 0.31, 0.67, 0.37]],
+                           "faces": [[0.55, 0.53, 0.62, 0.57]]}], [], 8)
+say(len(got[0]) == 3 and not any(framing._meet(b, (0.55, 0.53, 0.62, 0.57)) for b in got[0]),
+    f"соседние надписи одного кадра не склеиваются в одну рамку на голову (проба 16.12): {got}")
+say(framing.blur_spans([], [], 20) == ([], 0) and framing.blur_spans([{"at": 1.0, "faces": []}], [], 5) == ([], 0),
+    "текста нет (или разметка старая, без текста по кадрам) — размывать нечего")
 framing._ask_png = lambda png, prompt, tokens=300: None
 say(framing.marks_hint([b"F0", b"F1"]) is None, "модель не ответила ни по одному кадру — None, монтаж как раньше")
 who_asked = []
@@ -1711,6 +1750,33 @@ if ff:
     say(bright(gray(out, 3.0), 600, 1400) < 240,
         "в кадре есть лицо — «главное» не в счёт, окно по лицу (подкаст 04.12: человек со столом "
         "поднимал ролик, вылезали чужие субтитры)")
+    # 16.12: чужой текст посреди кадра — размыт, но только в сцене, где он есть.
+    lined = os.path.join(tmp, "lined.mp4")
+    stripes = ",".join(f"drawbox=x=100:y={y}:w=440:h=4:c=white:t=fill" for y in range(160, 200, 8))
+    subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x404040:s=640x360:r=25:d=2",
+                    "-f", "lavfi", "-i", "color=c=0x707070:s=640x360:r=25:d=2", "-filter_complex",
+                    f"[0:v][1:v]concat=n=2:v=1,{stripes}", "-c:v", "libx264", "-pix_fmt", "yuv420p", lined],
+                   check=True)
+    words = [0.15, 0.44, 0.85, 0.56]
+    seen = {"text": [words + [0.5]], "faces": [], "frames": 2,
+            "by_frame": [{"at": 1.0, "faces": [], "main": [], "text": []},
+                         {"at": 3.0, "faces": [], "main": [], "text": [words]}]}
+
+    def spread(path, at, y1, y2):          # перепад яркости поперёк полос надписи
+        col = [r[540] for r in gray(path, at)[y1:y2]]
+        return max(col) - min(col)
+
+    info = rendering.render(lined, "EL GESTO | QUE MANDA", flat, out, (ff, fp), marks=lambda: seen)
+    vw, vh, vx, vy = info["video"]
+    band = (vy + int(0.46 * vh), vy + int(0.53 * vh))
+    say(len(info["blurs"]) == 1 and abs(info["blurs"][0][4] - 2.0) < 0.1 and info["text_left"] == 0
+        and spread(out, 1.0, *band) > 150 and spread(out, 3.0, *band) < 40,
+        f"текст посреди кадра — размыт только в своей сцене: {info['blurs']}, перепад "
+        f"{spread(out, 1.0, *band)} → {spread(out, 3.0, *band)}")
+    off = copy.deepcopy(flat)
+    off["video"]["blur_text"] = False
+    info = rendering.render(lined, "EL GESTO | QUE MANDA", off, out, (ff, fp), marks=lambda: seen)
+    say(info["blurs"] == [] and spread(out, 3.0, *band) > 150, "в шаблоне blur_text: false — не размываем")
     if fp:
         kinds = subprocess.run([fp, "-v", "error", "-show_entries", "stream=codec_type", "-of",
                                 "csv=p=0", out], capture_output=True, text=True).stdout.split()

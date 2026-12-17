@@ -11,7 +11,8 @@
     "center_y": 986,
     "max_height": 860,
     "fill_width": true,
-    "crop_bars": true
+    "crop_bars": true,
+    "blur_text": true
   },
   "title": {
     "font": "Rubik-Bold.ttf",

@@ -508,7 +508,10 @@ class Probe:
         found = []
         for serial, state in adb.devices():
             name = ""
-            if state == "device":
+            # Модель спрашиваем только у телефона без имени. Раньше — у всех
+            # и каждые 12 с, причём в КАЖДОЙ службе: при 20 телефонах это
+            # ~400 лишних обращений к adb за круг (17.12).
+            if state == "device" and devices.name_of(serial) == serial:
                 try:
                     name = adb.raw("-s", serial, "shell", "getprop",
                                    "ro.product.model", check=False,
@@ -1835,13 +1838,69 @@ def _hub_live():
     return [d["serial"] for d in HUB["devices"] if d["state"] == "device"]
 
 
+# Сколько секунд подряд adb должен не видеть ни одного телефона (или не
+# отвечать), прежде чем его перезапускать. 17.12, 8-20 телефонов: раньше
+# хватало ОДНОГО пустого ответа, а перезапуск adb роняет все телефоны разом
+# на 10-15 с — посреди сессий у всех. Настоящая «слепота» adb держится
+# минутами (см. adb.heal_if_blind), так что 20 с ожидания ничего не стоят.
+HUB_BLIND_AFTER = 20.0
+
+
+def _hub_seen():
+    """Список от adb — или None, если пустота/сбой пока слишком короткие,
+    чтобы им верить: тогда окно оставляет прежний список как есть."""
+    try:
+        seen = adb.devices(strict=True)
+    except adb.AdbError:
+        seen = None
+    if seen:
+        HUB["blind_since"] = 0.0
+        return seen
+    now = time.time()
+    HUB["blind_since"] = HUB.get("blind_since") or now
+    if now - HUB["blind_since"] < HUB_BLIND_AFTER and HUB["devices"]:
+        return None
+    if adb.heal_if_blind():
+        quiet = now - HUB["blind_since"]
+        print("[adb] телефонов не видно"
+              + (f" уже {quiet:.0f} с" if quiet >= 1 else "")
+              + " — перезапустил сервер adb", flush=True)
+        try:
+            seen = adb.devices(strict=True)
+        except adb.AdbError:
+            seen = None
+    return seen or []
+
+
+def _hub_note_changes(live):
+    """В журнал окна: какой телефон пропал и через сколько вернулся. По этим
+    строкам видно, уходят телефоны разом (хаб, питание, adb) или по одному
+    (кабель, разъём, сам телефон)."""
+    now = time.time()
+    before = HUB.get("live_set")
+    HUB["live_set"] = set(live)
+    if before is None:
+        return                       # первый опрос: сравнивать не с чем
+    gone_at = HUB.setdefault("gone_at", {})
+    states = {d["serial"]: d["state"] for d in HUB["devices"]}
+    for serial in sorted(before - set(live)):
+        gone_at[serial] = now
+        why = states.get(serial)
+        print(f"[телефоны] {devices.name_of(serial)} пропал"
+              + (f" ({why})" if why else ""), flush=True)
+    for serial in sorted(set(live) - before):
+        since = gone_at.pop(serial, None)
+        print(f"[телефоны] {devices.name_of(serial)} "
+              + (f"вернулся через {now - since:.0f} с" if since else "подключён"),
+              flush=True)
+
+
 def _hub_refresh():
     """Кто подключён, у всех ли подключённых есть служба, как у служб дела."""
     found = []
-    seen = adb.devices()
-    if not seen and adb.heal_if_blind():
-        print("[adb] телефонов не видно — перезапустил сервер adb", flush=True)
-        seen = adb.devices()
+    seen = _hub_seen()
+    if seen is None:
+        return                       # короткий сбой adb: прежний список в силе
     for serial, state in seen:
         name = HUB["names"].get(serial, "")
         if state == "device" and not name:
@@ -1858,6 +1917,7 @@ def _hub_refresh():
                       "link": "по сети" if ":" in serial else "кабель"})
     HUB["devices"] = found
     live = _hub_live()
+    _hub_note_changes(live)
     for serial in live:
         fleet.FLEET.ensure(serial)
     known = [d["serial"] for d in devices.known(live)]

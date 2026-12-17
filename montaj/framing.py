@@ -40,6 +40,9 @@ ROW_SURE = 0.9             # так плотно занята картинкой
 MOVE = 0.5                 # средняя разница яркости между кадрами: строка «живая»
 BAR_MAX = 20               # самое большое отличие точки поля от его цвета (шум сжатия)
 EDGE_FLAT = 16             # разброс яркости ровного края — это поле, а не съёмка
+STEADY_SHARE = 0.6         # строка — картинка хотя бы на такой доле кадров: общая часть всех сцен
+STEADY_KEEP = 0.5          # общая часть ниже этой доли полосы — режем по полосе, как раньше
+STEADY_LIT = 0.05          # в кадре строка занята картинкой хотя бы на эту долю ширины
 
 
 def _gray_frames(path, ffmpeg, meta, count=7):
@@ -134,7 +137,28 @@ def content_box(frames, sw, sh):
         x1, x2 = 0, sw - 1
     if (y2 - y1 + 1) >= sh * 0.97 and (x2 - x1 + 1) >= sw * 0.97:
         return None
-    return x1, y1, x2, y2
+    return _steady(frames, sw, near, (x1, y1, x2, y2))
+
+
+def _steady(frames, sw, near, box):
+    """Полоса по общей части всех сцен (16.12). У исходника сцены бывают
+    разной высоты: в высоких над картинкой чужая надпись («For The First
+    Time… 🇺🇸🇰🇵»), под ней водяной знак и лишний низ. Полоса — всё, что
+    хоть раз было картинкой, и всё это выходило в ролик, а окно прыгало от
+    сцены к сцене; руками ролик доделывали одним окном по той части, что
+    есть в каждой сцене. Так и режем: строки, где картинка есть хотя бы на
+    STEADY_SHARE кадров. Только сужаем и не меньше чем до STEADY_KEEP полосы."""
+    x1, y1, x2, y2 = box
+    least = STEADY_LIT * (x2 - x1 + 1)
+    on = []
+    for y in range(y1, y2 + 1):
+        seen = sum(1 for fr in frames
+                   if sum(near[fr[y * sw + x]] > DARK for x in range(x1, x2 + 1)) > least)
+        on.append(seen / len(frames) >= STEADY_SHARE)
+    a, b = _longest_run(on, gap=2)
+    if b < a or (b - a + 1) < STEADY_KEEP * (y2 - y1 + 1):
+        return box
+    return x1, y1 + a, x2, y1 + b
 
 
 # ------------------------------------------------ подсказка модели (29.11)
@@ -262,7 +286,8 @@ def marks_hint(frames):
 
     04.12 (голубь внизу кадра ушёл под подпись канала): ещё «главное» в
     кадре. У кадров из `shots` известно время — тогда "by_frame": [{"at",
-    "faces", "main"}, ...]: по ним ролик встаёт в каждой сцене по-своему."""
+    "faces", "main", "text"}, ...]: по ним ролик встаёт в каждой сцене
+    по-своему, а текст кадра (16.12) размывается в своё время (`blur_spans`)."""
     if not frames:
         return None
     per, faces, by_frame = [], [], []
@@ -280,7 +305,8 @@ def marks_hint(frames):
         main = main[0] if isinstance(main, list) and main and isinstance(main[0], list) else main
         main = look_box(main, 0.02)
         if getattr(png, "at", None) is not None:
-            by_frame.append({"at": png.at, "faces": found, "main": list(main) if main else []})
+            by_frame.append({"at": png.at, "faces": found, "main": list(main) if main else [],
+                             "text": [list(b) for b in per[-1]]})
     if not per:
         return None
     text = [[*b, round(sum(any(_covers(c, b) for c in other) for other in per) / len(per), 3)]
@@ -504,6 +530,86 @@ def place_scenes(cuts, frames, vy, vh, texts, top, bottom, part, whole):
         if not out or (out[-1][1]["y"], out[-1][1]["grow"]) != (got["y"], got["grow"]):
             out.append((a, got))
     return out
+
+
+# ------------------------------------------------ размытие чужого текста (16.12)
+#
+# Срезать можно только текст у края, и то если там нет лица. Остальной
+# (титр посреди кадра, надпись у головы, ник рядом с главным) размывается —
+# только пока он на экране: в сценах, где модель его видела. Время надписи
+# известно по кадрам модели: от соседнего кадра без неё до соседнего кадра
+# без неё, но не дальше склеек её сцены — на склейке надпись обычно меняется.
+
+BLUR_PAD = 0.02      # запас вокруг рамки модели (доля стороны ролика)
+BLUR_MAX = 0.3       # рамка больше этой доли кадра — это уже картинка, не размываем
+BLUR_KEEP = 0.4      # от лица рамку подрезаем; осталось меньше этой доли — текст на лице, не трогаем
+
+
+def _meet(a, b):
+    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+
+def _off_face(box, face):
+    """Рамка `box` без лица: самая большая её часть сверху, снизу, слева или
+    справа от лица."""
+    x1, y1, x2, y2 = box[:4]
+    parts = [(x1, y1, x2, min(y2, face[1])), (x1, max(y1, face[3]), x2, y2),
+             (x1, y1, min(x2, face[0]), y2), (max(x1, face[2]), y1, x2, y2)]
+    return max(parts, key=lambda b: max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]))
+
+
+def blur_spans(by_frame, cuts, duration):
+    """Что и когда размыть: [(x1, y1, x2, y2, с, по), ...] — рамки в долях
+    ролика (с запасом BLUR_PAD), время в секундах; и сколько рамок не
+    трогаем: больше BLUR_MAX кадра (инфографика) или текст прямо на лице.
+    Лицо не размывается никогда (16.12, проба: рамка надписи над головой
+    вместе с соседней накрыла лицо) — рамка подрезается от лиц своего
+    времени. `by_frame` — кадры модели по времени: [{"at", "text": [рамки],
+    "faces": [рамки]}], `cuts` — склейки."""
+    frames = sorted((f for f in by_frame if "at" in f), key=lambda f: f["at"])
+    edges = [0.0] + sorted(cuts) + [max(duration, frames[-1]["at"] if frames else 0.0)]
+    spans, big = [], 0
+    for i, f in enumerate(frames):
+        at = f["at"]
+        lo = max(e for e in edges[:-1] if e <= at) if at >= edges[0] else 0.0
+        hi = min((e for e in edges[1:] if e > at), default=edges[-1])
+        start = max(lo, frames[i - 1]["at"]) if i else lo
+        end = min(hi, frames[i + 1]["at"]) if i + 1 < len(frames) else hi
+        for x1, y1, x2, y2, *_ in f.get("text") or []:
+            if (x2 - x1) * (y2 - y1) > BLUR_MAX:
+                big += 1                    # инфографика во весь кадр — это картинка
+                continue
+            spans.append([max(0.0, x1 - BLUR_PAD), max(0.0, y1 - BLUR_PAD),
+                          min(1.0, x2 + BLUR_PAD), min(1.0, y2 + BLUR_PAD), start, end])
+    # Та же надпись на соседних кадрах — одна рамка на всё её время.
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(spans)):
+            for j in range(i + 1, len(spans)):
+                a, b = spans[i], spans[j]
+                same = _covers(a, b) or _covers(b, a)       # та же надпись, а не соседняя строка
+                if same and (a[4], a[5]) != (b[4], b[5]) and min(a[5], b[5]) > max(a[4], b[4]):
+                    spans[i] = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]),
+                                min(a[4], b[4]), max(a[5], b[5])]
+                    del spans[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    keep = []
+    for s in spans:
+        if (s[2] - s[0]) * (s[3] - s[1]) > BLUR_MAX or s[5] <= s[4]:
+            continue
+        box, area = s[:4], (s[2] - s[0]) * (s[3] - s[1])
+        for f in frames:
+            if s[4] <= f["at"] <= s[5]:
+                for face in f.get("faces") or []:
+                    if _meet(box, face):
+                        box = _off_face(box, face)
+        if (box[2] - box[0]) * (box[3] - box[1]) >= BLUR_KEEP * area and box[2] > box[0] and box[3] > box[1]:
+            keep.append(tuple(round(v, 4) for v in (*box, s[4], s[5])))
+    return sorted(keep, key=lambda s: (s[4], s[1])), big + len(spans) - len(keep)
 
 
 def scene_cuts(path, ffmpeg, meta, crop=None):

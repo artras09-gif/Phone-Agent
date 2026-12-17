@@ -103,9 +103,15 @@ def exec_out(cmd, timeout=60):
     return raw("exec-out", cmd, timeout=timeout, binary=True)
 
 
-def devices():
-    """[(serial, state), ...]"""
+def devices(strict=False):
+    """[(serial, state), ...]
+
+    `strict` — отличать «телефонов нет» от «adb не ответил»: во втором случае
+    AdbError, а не пустой список. Без этого сбой самого adb выглядел как
+    «отключили все телефоны», и окно перезапускало сервер, роняя их все."""
     out = raw("devices", check=False, timeout=30)
+    if strict and "List of devices" not in out:
+        raise AdbError(f"adb devices не ответил: {out.strip()[:80]!r}")
     res = []
     for line in out.splitlines()[1:]:
         if "\t" in line:

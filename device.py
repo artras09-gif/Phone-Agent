@@ -488,7 +488,18 @@ def has_storage_access(package):
 
 def open_app(package):
     adb.shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1", check=False)
+    # monkey, закончив, сам включает автоповорот (в конце работы он
+    # «размораживает» поворот — thawRotation). Жалоба 17.12: заблокировал
+    # поворот, запустил программу — блокировка слетела, экран начал
+    # крутиться, и всё ломалось. Поэтому сразу возвращаем блокировку.
+    lock_rotation()
     human.pause(2.0, 3.5)
+
+
+def lock_rotation():
+    """Автоповорот выключен, экран закреплён в портрете."""
+    adb.shell("settings put system accelerometer_rotation 0; "
+              "settings put system user_rotation 0", check=False)
 
 
 def stop_app(package):
