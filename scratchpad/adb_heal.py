@@ -81,5 +81,45 @@ check("телефонов не видно — сервер перезапуще�
 calls.clear()
 check("через секунду снова — не трогаем (раз в минуту)", adb.heal_if_blind() is False and not calls)
 
+# Сервер завис (21.12): kill-server уходит по таймауту — лечение не падает,
+# зависший СВОЙ adb снимается, сервер поднимается заново.
+stopped = []
+adb._force_stop_own_adb = lambda: stopped.append(1) or True
+
+
+def hung(*a, **k):
+    calls.append(a[0])
+    if a[0] == "kill-server":
+        raise adb.AdbError("таймаут adb kill-server")
+    return ""
+
+
+adb.raw = hung
+adb._HEALED["at"] = 0
+calls.clear()
+try:
+    healed = adb.heal_if_blind()
+    raised = None
+except adb.AdbError as e:
+    healed, raised = False, e
+check(f"kill-server завис — без исключения, свой adb снят, сервер поднят: {calls}, снят {len(stopped)}",
+      raised is None and healed is True and stopped and calls == ["kill-server", "start-server"])
+
+# Снимаем только свой adb.exe: чужой (другой путь) не трогаем.
+import importlib  # noqa: E402
+importlib.reload(adb)
+import bundled  # noqa: E402
+import winsys  # noqa: E402
+killed = []
+bundled.pids = lambda image=None: [11, 22]
+adb.config.ADB = os.path.join(os.path.dirname(HERE), "tools", "platform-tools", "adb.exe")
+winsys.image_path = lambda pid: {11: adb.config.ADB.upper(),
+                                 22: r"C:\Android\sdk\platform-tools\adb.exe"}[pid]
+adb.subprocess.run = lambda cmd, **k: killed.append(cmd)
+adb.time.sleep = lambda s: None
+adb.usbdiag.ENABLED = False
+check(f"снят только свой adb: {killed}",
+      adb._force_stop_own_adb() is True and killed == [["taskkill", "/F", "/PID", "11"]])
+
 print("\nИТОГ:", "всё зелёное" if ok else "ЕСТЬ ПАДЕНИЯ")
 sys.exit(0 if ok else 1)

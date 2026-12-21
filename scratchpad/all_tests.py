@@ -30,6 +30,7 @@ TESTS = [
     ("scratchpad/fb_feed.py", "лента Facebook Reels: рецепт против живого дерева"),
     ("scratchpad/fb_post.py", "публикация в Facebook Reels: сеть, пропуск без приложения, «Next» по месту"),
     ("scratchpad/adb_heal.py", "слепой сервер adb: перезапуск с занятым портом, не чаще раза в минуту"),
+    ("scratchpad/usb_diag_test.py", "журнал отключений: adb против Windows, место, простой, коды ошибок, разбор"),
     ("scratchpad/hub_blind.py", "много телефонов: adb перезапускается только после 20 с тишины, журнал «пропал/вернулся», автоповорот заблокирован"),
     ("scratchpad/tiktok_gallery.py", "галерея TikTok: наш ролик по подписи длины, даже когда id сменились"),
     ("scratchpad/threads_net.py", "Threads: пост и статистика без прогрева, свежий ролик, чужой черновик"),
@@ -131,9 +132,11 @@ def run_one(path):
     часть тестов печатает «НЕТ», но выходит нулём."""
     started = time.time()
     try:
+        # Подставные телефоны тестов не должны попадать в настоящий журнал отключений.
+        env = dict(os.environ, PHONEAGENT_USBDIAG="0")
         res = subprocess.run([sys.executable, path], cwd=BASE, timeout=300,
                              capture_output=True, text=True,
-                             encoding="utf-8", errors="replace")
+                             encoding="utf-8", errors="replace", env=env)
     except subprocess.TimeoutExpired:
         return False, "не уложился в 5 минут", 300.0
     out = (res.stdout or "") + (res.stderr or "")

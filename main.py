@@ -640,6 +640,16 @@ def cmd_queue(args):
     return 0
 
 
+def cmd_usb_log(args):
+    """Разбор журнала отключений телефонов (его пишет окно программы)."""
+    import usbdiag
+    for line in usbdiag.report(usbdiag.load(args.days)):
+        print(line)
+    if args.open and os.path.exists(usbdiag.PATH):
+        os.startfile(os.path.dirname(usbdiag.PATH))
+    return 0
+
+
 def cmd_serve(args):
     import fleet
 
@@ -1389,6 +1399,11 @@ def build_parser():
 
     sub.add_parser("bench").set_defaults(fn=cmd_bench)
 
+    ul = sub.add_parser("usb-log", help="почему отключаются телефоны: разбор журнала")
+    ul.add_argument("--days", type=float, default=7, help="за сколько дней (7)")
+    ul.add_argument("--open", action="store_true", help="открыть папку с журналом")
+    ul.set_defaults(fn=cmd_usb_log)
+
     ui_cmd = sub.add_parser("ui")
     ui_cmd.add_argument("--port", type=int, default=8765)
     ui_cmd.add_argument("--no-window", action="store_true",
@@ -1497,7 +1512,7 @@ def main():
     if args.cmd not in ("doctor", "stop", "resume", "queue", "add",
                         "install-keyboard", "analyze", "content", "vision",
                         "interests", "remote", "stats", "plan", "ui", "bench",
-                        "fleet", "bot", "links", "worker"):
+                        "fleet", "bot", "links", "worker", "usb-log"):
         if not adb.ensure():
             print("Телефон не отвечает. Проверь кабель и отладку по USB.")
             return 1

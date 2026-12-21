@@ -56,6 +56,7 @@ import prefs
 import runlog
 import scheduler
 import stats
+import usbdiag
 import vision
 
 HOST = "127.0.0.1"
@@ -1851,7 +1852,8 @@ def _hub_seen():
     чтобы им верить: тогда окно оставляет прежний список как есть."""
     try:
         seen = adb.devices(strict=True)
-    except adb.AdbError:
+    except adb.AdbError as e:
+        usbdiag.adb_silent(e)
         seen = None
     if seen:
         HUB["blind_since"] = 0.0
@@ -1862,6 +1864,7 @@ def _hub_seen():
         return None
     if adb.heal_if_blind():
         quiet = now - HUB["blind_since"]
+        usbdiag.adb_restarted(quiet)
         print("[adb] телефонов не видно"
               + (f" уже {quiet:.0f} с" if quiet >= 1 else "")
               + " — перезапустил сервер adb", flush=True)
@@ -1918,6 +1921,8 @@ def _hub_refresh():
     HUB["devices"] = found
     live = _hub_live()
     _hub_note_changes(live)
+    # Журнал отключений: сверка adb с Windows, место телефона, чем был занят.
+    usbdiag.tick(seen, {s: (b or {}).get("action", "") for s, b in HUB["brief"].items()})
     for serial in live:
         fleet.FLEET.ensure(serial)
     known = [d["serial"] for d in devices.known(live)]

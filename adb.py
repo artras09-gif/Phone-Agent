@@ -1,9 +1,12 @@
 """Тонкая обёртка над adb. Всё общение с телефоном идёт через этот модуль."""
+import os
+import shutil
 import subprocess
 import time
 
 import abort
 import config
+import usbdiag
 
 
 class AdbError(RuntimeError):
@@ -45,10 +48,13 @@ def raw(*args, timeout=60, check=True, binary=False, _healed=False):
     # Внутри `abort.guarded()` после «Остановить» телефон больше не трогаем:
     # бросаем `abort.Stopped` вместо касания (лента, 2026-11-25).
     abort.check()
+    cmd = _base() + list(args)
+    started = time.monotonic()
     try:
-        p = subprocess.run(_base() + list(args), capture_output=True, timeout=timeout,
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout,
                            creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired as e:
+        usbdiag.adb_failure(cmd, "timeout", time.monotonic() - started)
         raise AdbError(f"таймаут adb {' '.join(args)}") from e
     except FileNotFoundError as e:
         raise AdbError(
@@ -62,6 +68,12 @@ def raw(*args, timeout=60, check=True, binary=False, _healed=False):
             f"не удалось запустить adb ({config.ADB}): {e}. "
             "В ADB_PATH должен быть путь к файлу adb.exe, а не к папке."
         ) from e
+
+    usbdiag.adb_slow(cmd, time.monotonic() - started)
+    if p.returncode != 0:
+        # Журнал отключений: «device offline / not found» — след пропавшего
+        # телефона, даже если вызывающий ошибку не проверяет.
+        usbdiag.adb_failure(cmd, p.stderr.decode("utf-8", "replace").strip())
 
     if check and p.returncode != 0:
         err = p.stderr.decode("utf-8", "replace").strip()
@@ -140,13 +152,44 @@ def heal_if_blind(cooldown=60.0):
     # отпускается, порт сервера занимаем сами: клиенты получают ошибку и
     # сервер не запускают (проверено 13.11 — без этого лечение проигрывало
     # соседнему опросу раз за разом).
+    # Живьём 21.12: сервер завис, `kill-server` четыре раза подряд ждал по 30 с
+    # и бросал AdbError — лечение обрывалось, окно сыпало «сбой опроса», а
+    # живой зависший сервер держал USB. Теперь не ответил за 10 с — снимаем
+    # СВОЙ adb.exe (чужие копии не трогаем) и ждём, пока он уйдёт.
     for _ in range(4):
-        raw("kill-server", check=False, timeout=30)
+        try:
+            raw("kill-server", check=False, timeout=10)
+        except AdbError:
+            _force_stop_own_adb()
         if _hold_port(SERVER_PORT, settle=5.0):
             break
-    raw("start-server", check=False, timeout=30)
+        _force_stop_own_adb()
+    try:
+        raw("start-server", check=False, timeout=30)
+    except AdbError as e:
+        print(f"[adb] сервер не поднялся: {e}", flush=True)
     time.sleep(3)
     return True
+
+
+def _force_stop_own_adb():
+    """Снять зависший сервер adb — только с нашим путём к adb.exe. True — снимали."""
+    try:
+        import bundled
+        import winsys
+        own = os.path.normcase(os.path.abspath(shutil.which(config.ADB) or config.ADB))
+        victims = [pid for pid in (bundled.pids("adb.exe") or [])
+                   if winsys.image_path(pid)
+                   and os.path.normcase(os.path.abspath(winsys.image_path(pid))) == own]
+        for pid in victims:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True,
+                           timeout=15, creationflags=NO_WINDOW)
+        if victims:
+            usbdiag.write("adb_force_stop", pids=victims)
+            time.sleep(1.0)
+        return bool(victims)
+    except Exception:
+        return False
 
 
 SERVER_PORT = 5037
