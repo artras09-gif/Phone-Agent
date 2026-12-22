@@ -1,6 +1,7 @@
 """Тонкая обёртка над adb. Всё общение с телефоном идёт через этот модуль."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -26,11 +27,175 @@ def prefer(serial):
     _PREFERRED = serial
 
 
+# ----------------------------------------------------------- страховка по Wi-Fi
+#
+# 22.12: телефоны теряли связь по USB при живом кабеле («read failed») и
+# возвращались сами через 10-20 минут. Ни перезапуск сервера, ни `reconnect`
+# этого не лечат — теряется сам канал до телефона. Зато adbd на телефоне
+# продолжает слушать порт, и тот же аппарат доступен по сети: `adb connect
+# <ip>:5555`. Адреса запоминаем, пока кабель жив, а при потере кабеля
+# подключаемся по сети — под ТЕМ ЖЕ серийником, чтобы у телефона не появилось
+# второго «пространства» и его служба продолжала работать.
+WIFI_PORT = 5555
+_WIFI_FILE = os.path.join(config.BASE, "wifi.json")
+_WIFI_LOCK = threading.Lock()
+_WIFI_ACTIVE = {}          # серийник -> «ip:5555», по которому он сейчас доступен
+_WIFI_TRIED = {}           # серийник -> когда последний раз пробовали подключиться
+
+
+def wifi_map():
+    """{серийник: ip} — адреса, которые знаем. Общие на все процессы."""
+    try:
+        with open(_WIFI_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items()
+            if isinstance(v, str) and ":" not in str(k)}
+
+
+def wifi_remember(serial, ip):
+    """Запомнить адрес телефона. Молча — сеть не должна ронять программу."""
+    if not serial or not ip or ":" in serial:
+        return
+    data = wifi_map()
+    if data.get(serial) == ip:
+        return
+    data[serial] = ip
+    try:
+        with open(_WIFI_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def wifi_address(serial):
+    """«ip:5555» для телефона или None, если адреса не знаем."""
+    ip = wifi_map().get(serial)
+    return f"{ip}:{WIFI_PORT}" if ip else None
+
+
+def _wifi_twin(serial):
+    """Адрес, по которому телефон доступен вместо кабеля (или None)."""
+    with _WIFI_LOCK:
+        return _WIFI_ACTIVE.get(serial)
+
+
+def _adb_server(*args, timeout=20):
+    """Команда самому серверу adb, без `-s`: серийник тут ни при чём."""
+    try:
+        p = subprocess.run([config.ADB, *args], capture_output=True,
+                           timeout=timeout, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return p.stdout.decode("utf-8", "replace")
+
+
+def wifi_connect(serial, cooldown=60.0):
+    """Подключить телефон по сети. True — подключился.
+
+    Ничего не роняет: `adb connect` не трогает остальные телефоны, поэтому
+    пробовать можно и до перезапуска сервера.
+    """
+    address = wifi_address(serial)
+    if not address:
+        return False
+    now = time.time()
+    with _WIFI_LOCK:
+        if now - _WIFI_TRIED.get(serial, 0.0) < cooldown:
+            return False
+        _WIFI_TRIED[serial] = now
+    out = _adb_server("connect", address)
+    ok = "connected to" in out.lower() and "cannot" not in out.lower()
+    usbdiag.write("adb_wifi_connect", serial=serial, address=address, ok=ok)
+    if ok:
+        with _WIFI_LOCK:
+            _WIFI_ACTIVE[serial] = address
+    return ok
+
+
+def _wifi_sync(res):
+    """Сетевое подключение — это тот же телефон: показываем его под своим
+    серийником и запоминаем, по какому адресу он сейчас доступен.
+
+    Телефон, который есть и по кабелю, и по сети, показываем один раз — по
+    кабелю: он быстрее, и двух записей об одном аппарате быть не должно.
+    """
+    by_ip = {ip: serial for serial, ip in wifi_map().items()}
+    usb = {s for s, _ in res if ":" not in s}
+    out = []
+    for serial, state in res:
+        if ":" in serial:
+            owner = by_ip.get(serial.rsplit(":", 1)[0])
+            if owner:
+                if owner not in usb:
+                    with _WIFI_LOCK:
+                        _WIFI_ACTIVE[owner] = serial
+                    out.append((owner, state))
+                continue          # кабель главнее — второй раз не показываем
+        out.append((serial, state))
+    with _WIFI_LOCK:
+        for owner in list(_WIFI_ACTIVE):
+            if owner in usb:
+                _WIFI_ACTIVE.pop(owner, None)
+    return out
+
+
+def wifi_ip(serial):
+    """Адрес wlan0 у телефона или None."""
+    try:
+        out = raw("-s", serial, "shell", "ip -f inet addr show wlan0",
+                  check=False, timeout=15)
+    except AdbError:
+        return None
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out or "")
+    return m.group(1) if m else None
+
+
+def wifi_refresh(serials):
+    """Запомнить адреса живых телефонов и включить им приём по сети.
+
+    Адрес по DHCP меняется, а после перезагрузки телефона порт 5555 слетает —
+    поэтому обновляем и то и другое, пока кабель жив. `tcpip` перезапускает
+    adbd на телефоне (секунда без связи), поэтому делаем это только когда
+    порт ещё не включён.
+    """
+    done = []
+    for serial in serials or []:
+        if not serial or ":" in serial or _in_heal():
+            continue
+        ip = wifi_ip(serial)
+        if not ip:
+            continue
+        known = wifi_map().get(serial)
+        wifi_remember(serial, ip)
+        try:
+            port = raw("-s", serial, "shell", "getprop service.adb.tcp.port",
+                       check=False, timeout=15).strip()
+        except AdbError:
+            port = ""
+        armed = False
+        if port != str(WIFI_PORT):
+            try:
+                raw("-s", serial, "tcpip", str(WIFI_PORT), check=False, timeout=30)
+                armed = True
+                time.sleep(1.0)
+            except AdbError:
+                pass
+        if armed or known != ip:
+            print(f"[wifi] {serial}: {ip}" + (" — включил приём по сети" if armed
+                  else " — адрес обновился"), flush=True)
+        done.append({"serial": serial, "ip": ip, "armed": armed})
+    return done
+
+
 def _base():
     cmd = [config.ADB]
     serial = config.SERIAL or _PREFERRED
     if serial:
-        cmd += ["-s", serial]
+        cmd += ["-s", _wifi_twin(serial) or serial]
     return cmd
 
 
@@ -185,7 +350,7 @@ def devices(strict=False):
         if "\t" in line:
             serial, state = line.split("\t", 1)
             res.append((serial.strip(), state.strip()))
-    return res
+    return _wifi_sync(res)
 
 
 def _restart_server():
@@ -503,6 +668,26 @@ def heal_lost(serials, wait=HEAL_WAIT):
     if _in_heal():
         result["why"] = "уже лечим"
         return result
+    # Страховка по сети: кабель мог отвалиться целиком (хаб, порт, разъём), а
+    # телефон жив и слушает порт. Подключаемся по Wi-Fi — это никого не роняет,
+    # в отличие от перезапуска сервера, поэтому пробуем первым делом.
+    wifi_back = []
+    for serial in all_serials:
+        if _is_device(serial):
+            continue
+        if wifi_connect(serial) and _is_device(serial):
+            wifi_back.append(serial)
+            print(f"[adb] {serial}: кабель потерян — подключился по сети",
+                  flush=True)
+    if wifi_back:
+        usbdiag.write("adb_heal_result", serials=all_serials,
+                      back=sorted(wifi_back), lost=[], wifi=True)
+    if len(wifi_back) == len(all_serials):
+        result.update(back=sorted(wifi_back), lost=[],
+                      why="подключился по сети")
+        return result
+    all_serials = [s for s in all_serials if s not in set(wifi_back)]
+    result["lost"] = list(all_serials)
     # Windows их видит? Не видит — дело не в adb: кабель, порт хаба, питание.
     # Перезапуск сервера тогда только уронит живые телефоны.
     devs = usbdiag.usb_devices()
@@ -519,9 +704,14 @@ def heal_lost(serials, wait=HEAL_WAIT):
         result["why"] = "лечит другой поток"
         return result
     try:
-        return _heal_locked(result, targets, wait)
+        out = _heal_locked(result, targets, wait)
     finally:
         _HEAL_LOCK.release()
+    if wifi_back:
+        out["back"] = sorted(set(out.get("back") or []) | set(wifi_back))
+        out["lost"] = [s for s in (out.get("lost") or [])
+                       if s not in set(wifi_back)]
+    return out
 
 
 def _heal_locked(result, targets, wait):

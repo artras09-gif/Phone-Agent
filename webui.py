@@ -1891,6 +1891,10 @@ HUB_HEAL_EVERY = 30.0
 # («read failed» 22.12 — разом у всех телефонов одного хаба). Пока по каналу
 # идёт обмен, порт не засыпает.
 KEEPALIVE_EVERY = 20.0
+# Раз в столько проходов профилактики (по 20 с) обновлять сетевые адреса
+# телефонов и включать им приём по сети — страховка на случай обрыва кабеля
+# (см. adb.wifi_refresh и adb.heal_lost).
+WIFI_REFRESH_EVERY = 30
 
 
 def _hub_heal_lost(seen):
@@ -2035,18 +2039,26 @@ def _hub_keepalive_loop():
     хотя Windows видела их как ни в чём не бывало, а счётчики USB не менялись.
     Пустой канал Windows усыпляет — а по спящему порту adb-сервер читать не
     может. Команда `echo` канал будит и заодно показывает, что телефон жив.
+
+    Раз в WIFI_REFRESH_EVERY проходов ещё и обновляет сетевые адреса живых
+    телефонов и включает им приём по сети: если кабель всё-таки отвалится,
+    лечение подключит тот же телефон по Wi-Fi (adb.heal_lost).
     """
+    rounds = 0
     while True:
         time.sleep(KEEPALIVE_EVERY)
         try:
-            for d in list(HUB.get("devices") or []):
-                if d.get("state") != "device":
-                    continue
+            live = [d["serial"] for d in list(HUB.get("devices") or [])
+                    if d.get("state") == "device"]
+            for serial in live:
                 try:
-                    adb.raw("-s", d["serial"], "shell", "echo", "ping",
+                    adb.raw("-s", serial, "shell", "echo", "ping",
                             check=False, timeout=8)
                 except adb.AdbError:
                     pass
+            rounds += 1
+            if live and (rounds - 1) % WIFI_REFRESH_EVERY == 0:
+                adb.wifi_refresh(live)
         except Exception as e:                    # пульт не должен падать
             print(f"[пульт] сбой профилактики: {type(e).__name__}: {e}", flush=True)
 
