@@ -1,7 +1,9 @@
 """Тонкая обёртка над adb. Всё общение с телефоном идёт через этот модуль."""
+import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 import abort
@@ -35,6 +37,48 @@ def _base():
 # Так adb отвечает, когда устройств несколько, а какое брать — не сказано.
 MULTIPLE = "more than one device"
 
+# Команды самого сервера adb: их не повторяют и не лечат по телефону.
+SERVER_COMMANDS = {"devices", "kill-server", "start-server", "reconnect",
+                   "version", "help", "host-features", "usb", "tcpip",
+                   "wait-for-device"}
+
+
+def _serial_in(cmd):
+    """Серийник из команды adb; `-s` бывает дважды — действует последний."""
+    serial = ""
+    for i, part in enumerate(cmd[:-1]):
+        if part == "-s":
+            serial = cmd[i + 1]
+    return serial
+
+
+def _command_of(cmd):
+    """Первое слово команды (после пути к adb и `-s <серийник>`)."""
+    i = 1
+    while i < len(cmd):
+        if cmd[i] == "-s":
+            i += 2
+            continue
+        if cmd[i].startswith("-"):
+            i += 1
+            continue
+        return cmd[i]
+    return ""
+
+
+def _never_reached(err):
+    """Ответ adb, означающий, что команда ДО ТЕЛЕФОНА НЕ ДОШЛА.
+
+    Такую команду можно повторить: она ничего не сделала. «protocol fault» и
+    «connection reset» сюда не входят — команда могла уйти на телефон, и
+    повторный `input tap` нажал бы дважды.
+    """
+    low = (err or "").lower()
+    return (("not found" in low and "device" in low)
+            or "device offline" in low
+            or "device unauthorized" in low
+            or "no devices/emulators" in low)
+
 
 # Без окна консоли: из программы без консоли (exe, pythonw) Windows иначе
 # открывает на каждый вызов adb новое окно поверх всех — а вызовов десятки
@@ -43,7 +87,7 @@ MULTIPLE = "more than one device"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def raw(*args, timeout=60, check=True, binary=False, _healed=False):
+def raw(*args, timeout=60, check=True, binary=False, _healed=False, _retried=False):
     """Выполнить adb-команду. binary=True — вернуть байты (для screencap)."""
     # Внутри `abort.guarded()` после «Остановить» телефон больше не трогаем:
     # бросаем `abort.Stopped` вместо касания (лента, 2026-11-25).
@@ -87,7 +131,19 @@ def raw(*args, timeout=60, check=True, binary=False, _healed=False):
             print(f"[adb] устройств несколько — закрепляю "
                   f"{config.SERIAL or _PREFERRED}", flush=True)
             return raw(*args, timeout=timeout, check=check, binary=binary,
-                       _healed=True)
+                       _healed=True, _retried=_retried)
+
+        # Телефон пропал из adb (22.12: четыре телефона с одного хаба разом,
+        # Windows их видела). Команда до телефона не дошла — значит повторить
+        # её безопасно: дожидаемся возврата телефона, при нужде лечим сервер.
+        if (not _retried and not _in_heal() and _never_reached(err)
+                and _serial_in(cmd) and _command_of(cmd) not in SERVER_COMMANDS):
+            serial = _serial_in(cmd)
+            print(f"[adb] {serial} пропал — жду возврата и повторяю "
+                  f"{' '.join(args)[:60]}", flush=True)
+            if _bring_back(serial):
+                return raw(*args, timeout=timeout, check=check, binary=binary,
+                           _healed=True, _retried=True)
 
         raise AdbError(f"adb {' '.join(args)} -> {p.returncode}: {err}")
 
@@ -135,27 +191,20 @@ def devices(strict=False):
 _HEALED = {"at": 0.0}
 
 
-def heal_if_blind(cooldown=60.0):
-    """Сервер adb не видит ни одного устройства — перезапустить его. True — перезапустили.
+def _restart_server():
+    """Снять сервер adb, дождаться, пока он отпустит USB, и поднять заново.
 
-    Живьём 13.11: сервер, поднятый сразу после того, как прежний погасили,
-    оставался «слепым» — телефоны воткнуты, Windows их видит, а список пуст, и
-    сам он не оживал. Ни одна служба телефона не поднималась, пока сервер не
-    перезапустили руками. Не чаще раза в `cooldown` секунд: если телефонов и
-    правда нет, незачем дёргать сервер каждый опрос окна."""
-    if time.time() - _HEALED["at"] < cooldown:
-        return False
-    _HEALED["at"] = time.time()
-    # Слепым сервер становится, если его подняли раньше, чем прежний отпустил
-    # USB. А поднимает его любой вызов adb — соседние потоки окна, службы, —
-    # через долю секунды после kill-server. Поэтому на время, пока USB
-    # отпускается, порт сервера занимаем сами: клиенты получают ошибку и
-    # сервер не запускают (проверено 13.11 — без этого лечение проигрывало
-    # соседнему опросу раз за разом).
-    # Живьём 21.12: сервер завис, `kill-server` четыре раза подряд ждал по 30 с
-    # и бросал AdbError — лечение обрывалось, окно сыпало «сбой опроса», а
-    # живой зависший сервер держал USB. Теперь не ответил за 10 с — снимаем
-    # СВОЙ adb.exe (чужие копии не трогаем) и ждём, пока он уйдёт.
+    Слепым сервер становится, если его подняли раньше, чем прежний отпустил
+    USB. А поднимает его любой вызов adb — соседние потоки окна, службы, —
+    через долю секунды после kill-server. Поэтому на время, пока USB
+    отпускается, порт сервера занимаем сами: клиенты получают ошибку и
+    сервер не запускают (проверено 13.11 — без этого лечение проигрывало
+    соседнему опросу раз за разом).
+    Живьём 21.12: сервер завис, `kill-server` четыре раза подряд ждал по 30 с
+    и бросал AdbError — лечение обрывалось, окно сыпало «сбой опроса», а
+    живой зависший сервер держал USB. Теперь не ответил за 10 с — снимаем
+    СВОЙ adb.exe (чужие копии не трогаем) и ждём, пока он уйдёт.
+    """
     for _ in range(4):
         try:
             raw("kill-server", check=False, timeout=10)
@@ -169,6 +218,20 @@ def heal_if_blind(cooldown=60.0):
     except AdbError as e:
         print(f"[adb] сервер не поднялся: {e}", flush=True)
     time.sleep(3)
+
+
+def heal_if_blind(cooldown=60.0):
+    """Сервер adb не видит ни одного устройства — перезапустить его. True — перезапустили.
+
+    Живьём 13.11: сервер, поднятый сразу после того, как прежний погасили,
+    оставался «слепым» — телефоны воткнуты, Windows их видит, а список пуст, и
+    сам он не оживал. Ни одна служба телефона не поднималась, пока сервер не
+    перезапустили руками. Не чаще раза в `cooldown` секунд: если телефонов и
+    правда нет, незачем дёргать сервер каждый опрос окна."""
+    if time.time() - _HEALED["at"] < cooldown:
+        return False
+    _HEALED["at"] = time.time()
+    _restart_server()
     return True
 
 
@@ -233,6 +296,216 @@ def _hold_port(port, settle, grab=5.0):
     return True
 
 
+# ------------------------------------------------- лечение потерянных телефонов
+#
+# 22.12: четыре телефона с одного хаба пропали из adb разом, хотя Windows
+# видела все девять и составные устройства были в порядке. Окно умело лечить
+# только полную «слепоту» (heal_if_blind) и молчало, а сессии листали ленту
+# вслепую. Теперь потеря конкретных телефонов лечится сама.
+
+# Не чаще раза в столько секунд на ВСЕ процессы: перезапуск сервера роняет
+# на 10-15 с даже живые телефоны, и дёргать его в цикле нельзя.
+HEAL_COOLDOWN = 90.0
+HEAL_WAIT = 45.0               # сколько ждать возврата телефонов после перезапуска
+
+_HEAL_FILE = os.path.join(config.LOG_DIR, "adb_heal.json")
+_HEAL_LOCK = threading.Lock()
+_HEAL_LOCAL = threading.local()
+_HEAL_GATE = None
+
+
+def _in_heal():
+    """Этот поток уже лечит: вложенное лечение запрещено — иначе поток
+    встанет на собственный замок."""
+    return getattr(_HEAL_LOCAL, "on", False)
+
+
+def _heal_gate():
+    """Замок на перезапуск сервера: один на все процессы программы."""
+    global _HEAL_GATE
+    if _HEAL_GATE is None:
+        import gate
+
+        _HEAL_GATE = gate.Gate("adb-heal", 1, os.path.join(config.BASE, ".gates"))
+    return _HEAL_GATE
+
+
+def _heal_state():
+    try:
+        with open(_HEAL_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _heal_write(data):
+    try:
+        with open(_HEAL_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def _heal_mark(serials):
+    """Запомнить момент перезапуска — кулдаун общий на все процессы."""
+    data = _heal_state()
+    data.update({"at": time.time(), "pid": os.getpid(), "serials": list(serials)})
+    _heal_write(data)
+
+
+def _heal_done(lost):
+    """Итог лечения: не вернулись — неудача, пауза до следующей попытки
+    удваивается; вернулись все — счётчик сброшен."""
+    data = _heal_state()
+    data["fails"] = (int(data.get("fails") or 0) + 1) if lost else 0
+    data["still"] = list(lost)
+    _heal_write(data)
+
+
+def _heal_recent(cooldown):
+    """Перезапускали ли сервер недавно. Пауза растёт с неудачами (90 с, 3 мин,
+    6 мин, 15 мин): телефон, который не лечится, не должен ронять остальные."""
+    data = _heal_state()
+    try:
+        at = float(data.get("at") or 0)
+    except (TypeError, ValueError):
+        return False
+    fails = min(int(data.get("fails") or 0), 4)
+    return time.time() - at < min(cooldown * (2 ** fails), 900.0)
+
+
+def _is_device(serial):
+    """Телефон в списке adb и в состоянии «device»."""
+    try:
+        return any(s == serial and state == "device" for s, state in devices())
+    except AdbError:
+        return False
+
+
+def _wait_back(serials, timeout):
+    """Дождаться, пока телефоны снова станут «device». Вернуть вернувшихся."""
+    want = set(serials)
+    back = set()
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            now = {s for s, state in devices() if state == "device"}
+        except AdbError:
+            now = set()
+        back |= want & now
+        if back == want or time.monotonic() >= deadline:
+            return sorted(back)
+        if abort.sleep(1.0):          # «Остановить» не должно ждать конца лечения
+            return sorted(back)
+
+
+def windows_sees(serial):
+    """Видит ли Windows этот телефон прямо сейчас. None — не знаем."""
+    devs = usbdiag.usb_devices()
+    if devs is None:
+        return None
+    return any(d["serial"] == str(serial).upper() for d in devs if d["serial"])
+
+
+def heal_lost(serials, cooldown=HEAL_COOLDOWN, wait=HEAL_WAIT):
+    """Телефоны, которые Windows видит, а adb — нет: перезапустить сервер adb.
+
+    Возвращает {"restarted", "back", "lost", "why"}: перезапускали ли,
+    кто вернулся, кто нет и почему не лечили.
+    """
+    all_serials = sorted({s for s in (serials or []) if s and ":" not in s})
+    result = {"restarted": False, "back": [], "lost": list(all_serials), "why": ""}
+    if not all_serials:
+        result["why"] = "некого лечить"
+        return result
+    if _in_heal():
+        result["why"] = "уже лечим"
+        return result
+    if _heal_recent(cooldown):
+        result["why"] = "сервер недавно перезапускали"
+        return result
+    # Windows их видит? Не видит — дело не в adb: кабель, порт хаба, питание.
+    # Перезапуск сервера тогда только уронит живые телефоны.
+    devs = usbdiag.usb_devices()
+    if devs is not None:
+        seen = {d["serial"] for d in devs if d["serial"]}
+        targets = [s for s in all_serials if s.upper() in seen]
+        if not targets:
+            result["why"] = "Windows эти телефоны не видит — это не adb"
+            usbdiag.write("adb_heal_skip", serials=all_serials, why=result["why"])
+            return result
+    else:
+        targets = list(all_serials)
+    if not _HEAL_LOCK.acquire(timeout=20):        # потоки одного процесса — по одному
+        result["why"] = "лечит другой поток"
+        return result
+    try:
+        return _heal_locked(result, targets, cooldown, wait)
+    finally:
+        _HEAL_LOCK.release()
+
+
+def _heal_locked(result, targets, cooldown, wait):
+    """Вторая половина heal_lost: под замком на потоки и на все процессы."""
+    lock = _heal_gate()
+    try:
+        lock.acquire(timeout=15)
+    except Exception:
+        result["why"] = "лечит другой процесс"
+        return result
+    _HEAL_LOCAL.on = True
+    try:
+        if all(_is_device(s) for s in targets):
+            result.update(back=list(targets), lost=[], why="вернулись сами")
+            return result
+        if _heal_recent(cooldown):        # пока ждали замок, лечил сосед
+            result["why"] = "сервер недавно перезапускали"
+            return result
+        _heal_mark(targets)
+        usbdiag.write("adb_heal_lost", serials=targets)
+        print(f"[adb] Windows видит, а adb потерял: {', '.join(targets)}"
+              " — перезапускаю сервер adb", flush=True)
+        _restart_server()
+        back = _wait_back(targets, wait)
+        lost = [s for s in targets if s not in back]
+        usbdiag.write("adb_heal_result", serials=targets, back=back, lost=lost)
+        _heal_done(lost)
+        if back:
+            print(f"[adb] вернулись: {', '.join(back)}", flush=True)
+        if lost:
+            print(f"[adb] не вернулись: {', '.join(lost)}"
+                  " — переткни кабель или перезагрузи телефон", flush=True)
+        result.update(restarted=True, back=back, lost=lost)
+        return result
+    finally:
+        _HEAL_LOCAL.on = False
+        lock.release()
+
+
+def _bring_back(serial, first_wait=8.0, extra_wait=30.0):
+    """Телефон пропал из adb: подождать и, если Windows его видит, вылечить.
+
+    True — телефон снова в списке adb в состоянии «device».
+    """
+    if _is_device(serial):
+        return True
+    if _wait_back([serial], first_wait):
+        return True
+    try:
+        result = heal_lost([serial])
+    except Exception as e:                     # лечение не должно ронять сессию
+        usbdiag.write("adb_heal_error", serial=serial, error=str(e)[:150])
+        result = {}
+    if _is_device(serial):
+        return True
+    if not result.get("restarted"):
+        # Сервер перезапускает кто-то другой (кулдаун, соседний процесс) —
+        # подождём его, а не станем лечить вторым подряд.
+        return bool(_wait_back([serial], extra_wait))
+    return False
+
+
 def connected():
     return any(state == "device" for _, state in devices())
 
@@ -268,15 +541,22 @@ def pin():
     return True
 
 
-def ensure(retries=3, delay=3):
-    """Дождаться живого устройства, при необходимости передёрнуть сервер.
+def ensure(retries=3, delay=3, serial=None):
+    """Дождаться СВОЕГО телефона, при необходимости вылечить его.
+
+    Раньше хватало «есть ли хоть какое-то устройство»: при пяти живых
+    телефонах потерянный шестой считался нормой, и команда уходила работать
+    с чужим. Теперь проверяем свой серийник, а если Windows видит телефон, а
+    adb — нет, лечим (heal_lost).
 
     Работаем по кабелю. Сеть — только запасной путь и только если он включён
     в config.REMOTE_ENABLED: тогда агент подтянет запомненный адрес, если
     телефона нет на USB.
     """
+    want = serial or config.SERIAL or _PREFERRED
+    healed = False
     for attempt in range(retries):
-        if connected():
+        if (_is_device(want) if want else connected()):
             pin()
             return True
 
@@ -290,11 +570,13 @@ def ensure(retries=3, delay=3):
                     pin()
                     return True
 
-        if attempt:
+        if want and not healed and windows_sees(want):
+            healed = heal_lost([want])["restarted"]
+        elif attempt and not healed:
             raw("kill-server", check=False, timeout=30)
             raw("start-server", check=False, timeout=30)
         time.sleep(delay)
-    return connected()
+    return _is_device(want) if want else connected()
 
 
 def screen_size():
