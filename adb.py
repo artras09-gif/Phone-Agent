@@ -188,9 +188,6 @@ def devices(strict=False):
     return res
 
 
-_HEALED = {"at": 0.0}
-
-
 def _restart_server():
     """Снять сервер adb, дождаться, пока он отпустит USB, и поднять заново.
 
@@ -220,19 +217,38 @@ def _restart_server():
     time.sleep(3)
 
 
-def heal_if_blind(cooldown=60.0):
+def heal_if_blind():
     """Сервер adb не видит ни одного устройства — перезапустить его. True — перезапустили.
 
     Живьём 13.11: сервер, поднятый сразу после того, как прежний погасили,
     оставался «слепым» — телефоны воткнуты, Windows их видит, а список пуст, и
     сам он не оживал. Ни одна служба телефона не поднималась, пока сервер не
-    перезапустили руками. Не чаще раза в `cooldown` секунд: если телефонов и
-    правда нет, незачем дёргать сервер каждый опрос окна."""
-    if time.time() - _HEALED["at"] < cooldown:
+    перезапустили руками.
+
+    22.12: у этого пути был свой кулдаун в памяти процесса (60 с), и он не брал
+    общий замок — окно и службы перезапускали сервер одновременно (две
+    остановки и четыре запуска за секунду), и каждый перезапуск ронял все
+    телефоны. Теперь перезапуск один на все процессы и не чаще раза в
+    RESTART_COOLDOWN: телефоны возвращаются сами через 10-20 минут, а частые
+    перезапуски мешают им вернуться.
+    """
+    if _in_heal() or _restart_recent():
         return False
-    _HEALED["at"] = time.time()
-    _restart_server()
-    return True
+    lock = _heal_gate()
+    try:
+        lock.acquire(timeout=10)
+    except Exception:
+        return False
+    _HEAL_LOCAL.on = True
+    try:
+        if _restart_recent():                # пока ждали замок, перезапустил сосед
+            return False
+        _restart_mark([])
+        _restart_server()
+        return True
+    finally:
+        _HEAL_LOCAL.on = False
+        lock.release()
 
 
 def _force_stop_own_adb():
@@ -303,12 +319,15 @@ def _hold_port(port, settle, grab=5.0):
 # только полную «слепоту» (heal_if_blind) и молчало, а сессии листали ленту
 # вслепую. Теперь потеря конкретных телефонов лечится сама.
 
-# Не чаще раза в столько секунд на ВСЕ процессы: перезапуск сервера роняет
-# на 10-15 с даже живые телефоны, и дёргать его в цикле нельзя.
-HEAL_COOLDOWN = 90.0
 HEAL_WAIT = 45.0               # сколько ждать возврата телефонов после перезапуска
 # Сколько ждать возврата после мягкого переподключения зависших «offline».
 HEAL_RECONNECT_WAIT = 20.0
+# Перезапуск сервера роняет ВСЕ телефоны, а возвращаются они сами через
+# 10-20 минут (22.12: шесть перезапусков за 20 минут оставили один телефон из
+# девяти). Поэтому перезапуск — не чаще раза в столько секунд на ВСЕ процессы,
+# а мягкое переподключение зависших «offline» — в пять раз чаще.
+RESTART_COOLDOWN = 600.0
+RECONNECT_COOLDOWN = 120.0
 # Лечение можно выключить переменной окружения: тесты с подставными
 # телефонами не должны трогать настоящий сервер adb.
 HEAL_ENABLED = os.environ.get("PHONEAGENT_ADB_HEAL", "1") != "0"
@@ -352,32 +371,56 @@ def _heal_write(data):
         pass
 
 
-def _heal_mark(serials):
-    """Запомнить момент перезапуска — кулдаун общий на все процессы."""
+def _restart_mark(serials):
+    """Запомнить момент перезапуска сервера — кулдаун общий на все процессы."""
     data = _heal_state()
-    data.update({"at": time.time(), "pid": os.getpid(), "serials": list(serials)})
+    data.update({"restart_at": time.time(), "pid": os.getpid(),
+                 "serials": list(serials)})
+    _heal_write(data)
+
+
+def _reconnect_mark(serials):
+    """Запомнить момент мягкого переподключения — тоже общий на все процессы."""
+    data = _heal_state()
+    data.update({"reconnect_at": time.time(), "pid": os.getpid(),
+                 "serials": list(serials)})
     _heal_write(data)
 
 
 def _heal_done(lost):
-    """Итог лечения: не вернулись — неудача, пауза до следующей попытки
-    удваивается; вернулись все — счётчик сброшен."""
+    """Итог лечения: кто не вернулся. Счётчик неудач — только для журнала:
+    пауза теперь одна на все процессы и от неудач не растёт."""
     data = _heal_state()
     data["fails"] = (int(data.get("fails") or 0) + 1) if lost else 0
     data["still"] = list(lost)
     _heal_write(data)
 
 
-def _heal_recent(cooldown):
-    """Перезапускали ли сервер недавно. Пауза растёт с неудачами (90 с, 3 мин,
-    6 мин, 15 мин): телефон, который не лечится, не должен ронять остальные."""
+def _restart_recent(cooldown=RESTART_COOLDOWN):
+    """Перезапускали ли сервер недавно — общий на все процессы.
+
+    Раньше пауза росла с неудачами (90 с → 15 мин), но её знал только
+    `heal_lost`: «слепота» окна перезапускала сервер по своему счётчику в
+    памяти процесса, и два пути лечения били друг друга. Теперь кулдаун один
+    на всех и от неудач не растёт: телефоны возвращаются сами через
+    10-20 минут, и дёргать сервер чаще — значит мешать им вернуться.
+    """
     data = _heal_state()
     try:
-        at = float(data.get("at") or 0)
+        at = float(data.get("restart_at") or data.get("at") or 0)
     except (TypeError, ValueError):
         return False
-    fails = min(int(data.get("fails") or 0), 4)
-    return time.time() - at < min(cooldown * (2 ** fails), 900.0)
+    return time.time() - at < cooldown
+
+
+def _reconnect_recent(cooldown=RECONNECT_COOLDOWN):
+    """Переподключали ли зависшие «offline» недавно — тоже общий на процессы."""
+    data = _heal_state()
+    try:
+        at = float(data.get("reconnect_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    return time.time() - at < cooldown
 
 
 def _is_device(serial):
@@ -439,11 +482,12 @@ def _reconnect_offline():
     return p.returncode == 0
 
 
-def heal_lost(serials, cooldown=HEAL_COOLDOWN, wait=HEAL_WAIT):
+def heal_lost(serials, wait=HEAL_WAIT):
     """Телефоны, которые Windows видит, а adb — нет: вернуть их.
 
     Сначала мягко: зависшие в «offline» переподключаются (`reconnect offline`),
-    и только если не помогло — перезапускается сервер adb.
+    и только если не помогло — перезапускается сервер adb, не чаще раза в
+    RESTART_COOLDOWN на все процессы.
 
     Возвращает {"restarted", "back", "lost", "why"}: перезапускали ли,
     кто вернулся, кто нет и почему не лечили.
@@ -458,9 +502,6 @@ def heal_lost(serials, cooldown=HEAL_COOLDOWN, wait=HEAL_WAIT):
         return result
     if _in_heal():
         result["why"] = "уже лечим"
-        return result
-    if _heal_recent(cooldown):
-        result["why"] = "сервер недавно перезапускали"
         return result
     # Windows их видит? Не видит — дело не в adb: кабель, порт хаба, питание.
     # Перезапуск сервера тогда только уронит живые телефоны.
@@ -478,12 +519,12 @@ def heal_lost(serials, cooldown=HEAL_COOLDOWN, wait=HEAL_WAIT):
         result["why"] = "лечит другой поток"
         return result
     try:
-        return _heal_locked(result, targets, cooldown, wait)
+        return _heal_locked(result, targets, wait)
     finally:
         _HEAL_LOCK.release()
 
 
-def _heal_locked(result, targets, cooldown, wait):
+def _heal_locked(result, targets, wait):
     """Вторая половина heal_lost: под замком на потоки и на все процессы."""
     lock = _heal_gate()
     try:
@@ -496,21 +537,18 @@ def _heal_locked(result, targets, cooldown, wait):
         if all(_is_device(s) for s in targets):
             result.update(back=list(targets), lost=[], why="вернулись сами")
             return result
-        if _heal_recent(cooldown):        # пока ждали замок, лечил сосед
-            result["why"] = "сервер недавно перезапускали"
-            return result
-        _heal_mark(targets)
-        usbdiag.write("adb_heal_lost", serials=targets)
 
-        # Сначала мягко: зависшие в «offline» переподключаем сами — перезапуск
-        # сервера ради них роняет на 10-15 с и живые телефоны.
+        # 1) Мягко: зависшие в «offline» переподключаем сами — перезапуск
+        #    сервера ради них роняет на 10-15 с и живые телефоны.
         back = set()
         stuck = _offline(targets)
-        if stuck:
+        if stuck and not _reconnect_recent():
+            _reconnect_mark(stuck)
+            usbdiag.write("adb_heal_lost", serials=targets, soft=True)
             print(f"[adb] зависли в offline: {', '.join(stuck)}"
                   " — переподключаю, живые телефоны не трогаю", flush=True)
             _reconnect_offline()
-            back |= set(_wait_back(targets, HEAL_RECONNECT_WAIT))
+            back |= set(_wait_back(stuck, HEAL_RECONNECT_WAIT))
             if len(back) == len(targets):
                 usbdiag.write("adb_heal_result", serials=targets,
                               back=sorted(back), lost=[], soft=True)
@@ -519,7 +557,20 @@ def _heal_locked(result, targets, cooldown, wait):
                 result.update(back=sorted(back), lost=[], why="переподключил")
                 return result
 
+        # 2) Жёстко: перезапуск сервера — один на все процессы и не чаще раза
+        #    в RESTART_COOLDOWN. Телефоны возвращаются сами через 10-20 минут,
+        #    а частые перезапуски мешают им вернуться (22.12).
         rest = [s for s in targets if s not in back]
+        if _restart_recent():
+            result["why"] = "сервер недавно перезапускали — ждём"
+            usbdiag.write("adb_heal_skip", serials=rest, why=result["why"])
+            print(f"[adb] {', '.join(rest)} не на связи, а сервер недавно"
+                  " перезапускали — не дёргаю: телефоны возвращаются сами",
+                  flush=True)
+            result.update(back=sorted(back), lost=rest)
+            return result
+        _restart_mark(rest)
+        usbdiag.write("adb_heal_lost", serials=rest)
         print(f"[adb] Windows видит, а adb потерял: {', '.join(rest)}"
               " — перезапускаю сервер adb", flush=True)
         _restart_server()
@@ -612,7 +663,7 @@ def ensure(retries=3, delay=3, serial=None):
     """
     want = serial or config.SERIAL or _PREFERRED
     healed = False
-    for attempt in range(retries):
+    for _ in range(retries):
         if (_is_device(want) if want else connected()):
             pin()
             return True
@@ -629,9 +680,9 @@ def ensure(retries=3, delay=3, serial=None):
 
         if want and not healed and windows_sees(want):
             healed = heal_lost([want])["restarted"]
-        elif attempt and not healed:
-            raw("kill-server", check=False, timeout=30)
-            raw("start-server", check=False, timeout=30)
+        # Раньше здесь был перезапуск сервера без общего замка и кулдауна:
+        # служба, не найдя свой телефон, роняла сервер соседям (22.12). Теперь
+        # лечит только heal_lost — один на все процессы.
         time.sleep(delay)
     return _is_device(want) if want else connected()
 

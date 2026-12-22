@@ -1886,6 +1886,11 @@ HUB_LOST_AFTER = 20.0
 # Не чаще раза в столько секунд пробовать лечить: если телефон не вернулся,
 # дёргать сервер каждым опросом нельзя (кулдаун есть и в adb.heal_lost).
 HUB_HEAL_EVERY = 30.0
+# Профилактика: раз в столько секунд — лёгкая команда на каждый живой телефон.
+# Пустой USB-канал Windows усыпляет, и adb-сервер теряет связь с телефоном
+# («read failed» 22.12 — разом у всех телефонов одного хаба). Пока по каналу
+# идёт обмен, порт не засыпает.
+KEEPALIVE_EVERY = 20.0
 
 
 def _hub_heal_lost(seen):
@@ -1934,10 +1939,11 @@ def _hub_heal_lost(seen):
             result = adb.heal_lost(waiting)
             for serial in result.get("back") or []:
                 lost.pop(serial, None)
-            # Не вернулись — пауза до следующей попытки растёт (до 10 минут):
-            # телефон, который не лечится, не должен ронять остальные.
+            # Не вернулись — пауза до следующей попытки растёт, но не дальше
+            # минуты: настоящий кулдаун (и на перезапуск сервера, и на
+            # переподключение) держит adb, и он один на все процессы.
             wait = HUB.get("heal_wait", HUB_HEAL_EVERY)
-            HUB["heal_wait"] = (min(wait * 2, 600.0) if result.get("lost")
+            HUB["heal_wait"] = (min(wait * 2, 60.0) if result.get("lost")
                                 else HUB_HEAL_EVERY)
         except Exception as e:                    # пульт не должен падать
             print(f"[adb] лечение не задалось: {type(e).__name__}: {e}", flush=True)
@@ -2020,6 +2026,29 @@ def _hub_loop():
         except Exception as e:                        # пульт не должен падать
             print(f"[пульт] сбой опроса телефонов: {type(e).__name__}: {e}", flush=True)
         time.sleep(HUB_EVERY)
+
+
+def _hub_keepalive_loop():
+    """Профилактика: будит USB-канал каждого живого телефона лёгкой командой.
+
+    22.12: телефоны одного внутреннего хаба теряли связь разом («read failed»),
+    хотя Windows видела их как ни в чём не бывало, а счётчики USB не менялись.
+    Пустой канал Windows усыпляет — а по спящему порту adb-сервер читать не
+    может. Команда `echo` канал будит и заодно показывает, что телефон жив.
+    """
+    while True:
+        time.sleep(KEEPALIVE_EVERY)
+        try:
+            for d in list(HUB.get("devices") or []):
+                if d.get("state") != "device":
+                    continue
+                try:
+                    adb.raw("-s", d["serial"], "shell", "echo", "ping",
+                            check=False, timeout=8)
+                except adb.AdbError:
+                    pass
+        except Exception as e:                    # пульт не должен падать
+            print(f"[пульт] сбой профилактики: {type(e).__name__}: {e}", flush=True)
 
 
 def _hub_phones():
@@ -2371,6 +2400,8 @@ def run(port=PORT, open_browser=True):
     config.set_stop(False)
     # Телефоны, их службы и сводки для переключателя.
     threading.Thread(target=_hub_loop, daemon=True).start()
+    # Профилактика: USB-канал живых телефонов не должен засыпать.
+    threading.Thread(target=_hub_keepalive_loop, daemon=True).start()
 
     httpd = Server((HOST, port), Handler)
 
