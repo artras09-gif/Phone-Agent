@@ -41,6 +41,7 @@ adb._HEAL_FILE = os.path.join(tmp, "adb_heal.json")
 adb._HEAL_GATE = gate.Gate("adb-heal-test", 1, os.path.join(tmp, "gates"))
 adb.usbdiag.ENABLED = False
 adb.abort.sleep = lambda seconds, step=0.2: False
+adb.HEAL_ENABLED = True            # в общем прогоне лечение выключено — включаем
 
 state = {"adb": [("aaa", "device"), ("bbb", "device")],
          "win": [{"serial": "AAA", "problem": 0}, {"serial": "BBB", "problem": 0}]}
@@ -68,6 +69,11 @@ res = adb.heal_lost(["bbb"])
 check(f"не трогаем: {res['why']}", not res["restarted"] and len(restarts) == 1)
 
 print("3. Windows телефона не видит — это не adb")
+adb.HEAL_ENABLED = False
+res = adb.heal_lost(["bbb"])
+check(f"лечение выключено — сервер не трогаем: {res['why']}",
+      not res["restarted"] and len(restarts) == 1)
+adb.HEAL_ENABLED = True
 os.remove(adb._HEAL_FILE)
 state["win"] = [{"serial": "AAA", "problem": 0}]
 res = adb.heal_lost(["bbb"])

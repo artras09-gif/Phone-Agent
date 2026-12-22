@@ -307,6 +307,9 @@ def _hold_port(port, settle, grab=5.0):
 # на 10-15 с даже живые телефоны, и дёргать его в цикле нельзя.
 HEAL_COOLDOWN = 90.0
 HEAL_WAIT = 45.0               # сколько ждать возврата телефонов после перезапуска
+# Лечение можно выключить переменной окружения: тесты с подставными
+# телефонами не должны трогать настоящий сервер adb.
+HEAL_ENABLED = os.environ.get("PHONEAGENT_ADB_HEAL", "1") != "0"
 
 _HEAL_FILE = os.path.join(config.LOG_DIR, "adb_heal.json")
 _HEAL_LOCK = threading.Lock()
@@ -418,6 +421,9 @@ def heal_lost(serials, cooldown=HEAL_COOLDOWN, wait=HEAL_WAIT):
     result = {"restarted": False, "back": [], "lost": list(all_serials), "why": ""}
     if not all_serials:
         result["why"] = "некого лечить"
+        return result
+    if not HEAL_ENABLED:
+        result["why"] = "лечение выключено (PHONEAGENT_ADB_HEAL=0)"
         return result
     if _in_heal():
         result["why"] = "уже лечим"

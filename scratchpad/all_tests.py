@@ -134,7 +134,7 @@ def run_one(path):
     started = time.time()
     try:
         # Подставные телефоны тестов не должны попадать в настоящий журнал отключений.
-        env = dict(os.environ, PHONEAGENT_USBDIAG="0")
+        env = dict(os.environ, PHONEAGENT_USBDIAG="0", PHONEAGENT_ADB_HEAL="0")
         res = subprocess.run([sys.executable, path], cwd=BASE, timeout=300,
                              capture_output=True, text=True,
                              encoding="utf-8", errors="replace", env=env)
