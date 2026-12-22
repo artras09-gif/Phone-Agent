@@ -307,6 +307,8 @@ def _hold_port(port, settle, grab=5.0):
 # на 10-15 с даже живые телефоны, и дёргать его в цикле нельзя.
 HEAL_COOLDOWN = 90.0
 HEAL_WAIT = 45.0               # сколько ждать возврата телефонов после перезапуска
+# Сколько ждать возврата после мягкого переподключения зависших «offline».
+HEAL_RECONNECT_WAIT = 20.0
 # Лечение можно выключить переменной окружения: тесты с подставными
 # телефонами не должны трогать настоящий сервер adb.
 HEAL_ENABLED = os.environ.get("PHONEAGENT_ADB_HEAL", "1") != "0"
@@ -411,8 +413,37 @@ def windows_sees(serial):
     return any(d["serial"] == str(serial).upper() for d in devs if d["serial"])
 
 
+def _offline(serials):
+    """Кто из телефонов adb показывает, но завис в состоянии «offline»."""
+    try:
+        states = dict(devices())
+    except AdbError:
+        return []
+    return [s for s in serials if states.get(s) == "offline"]
+
+
+def _reconnect_offline():
+    """Сбросить зависшие «offline»-соединения: `adb reconnect offline`.
+
+    22.12, 14:26: сервер adb перезапустили, все девять телефонов появились в
+    списке — и восемь зависли в «offline». Перезапуск сервера их не лечил, а
+    `reconnect offline` сбрасывает только зависшие соединения и живые
+    телефоны не трогает. Команда серверная и серийник не принимает, поэтому
+    зовём adb напрямую: `raw()` добавил бы `-s` закреплённого телефона.
+    """
+    try:
+        p = subprocess.run([config.ADB, "reconnect", "offline"],
+                           capture_output=True, timeout=15, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0
+
+
 def heal_lost(serials, cooldown=HEAL_COOLDOWN, wait=HEAL_WAIT):
-    """Телефоны, которые Windows видит, а adb — нет: перезапустить сервер adb.
+    """Телефоны, которые Windows видит, а adb — нет: вернуть их.
+
+    Сначала мягко: зависшие в «offline» переподключаются (`reconnect offline`),
+    и только если не помогло — перезапускается сервер adb.
 
     Возвращает {"restarted", "back", "lost", "why"}: перезапускали ли,
     кто вернулся, кто нет и почему не лечили.
@@ -470,10 +501,30 @@ def _heal_locked(result, targets, cooldown, wait):
             return result
         _heal_mark(targets)
         usbdiag.write("adb_heal_lost", serials=targets)
-        print(f"[adb] Windows видит, а adb потерял: {', '.join(targets)}"
+
+        # Сначала мягко: зависшие в «offline» переподключаем сами — перезапуск
+        # сервера ради них роняет на 10-15 с и живые телефоны.
+        back = set()
+        stuck = _offline(targets)
+        if stuck:
+            print(f"[adb] зависли в offline: {', '.join(stuck)}"
+                  " — переподключаю, живые телефоны не трогаю", flush=True)
+            _reconnect_offline()
+            back |= set(_wait_back(targets, HEAL_RECONNECT_WAIT))
+            if len(back) == len(targets):
+                usbdiag.write("adb_heal_result", serials=targets,
+                              back=sorted(back), lost=[], soft=True)
+                _heal_done([])
+                print(f"[adb] вернулись: {', '.join(sorted(back))}", flush=True)
+                result.update(back=sorted(back), lost=[], why="переподключил")
+                return result
+
+        rest = [s for s in targets if s not in back]
+        print(f"[adb] Windows видит, а adb потерял: {', '.join(rest)}"
               " — перезапускаю сервер adb", flush=True)
         _restart_server()
-        back = _wait_back(targets, wait)
+        back |= set(_wait_back(rest, wait))
+        back = sorted(back)
         lost = [s for s in targets if s not in back]
         usbdiag.write("adb_heal_result", serials=targets, back=back, lost=lost)
         _heal_done(lost)

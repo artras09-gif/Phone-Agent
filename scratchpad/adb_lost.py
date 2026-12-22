@@ -12,6 +12,8 @@
   4. Команда, не дошедшая до телефона, повторяется; ушедшая — нет.
   5. ensure() проверяет СВОЙ серийник, а не «есть ли хоть какой-то телефон».
   6. Окно лечит потерянный телефон в фоне и не мешает лечению «слепоты».
+  7. Зависшие в «offline» переподключаются без перезапуска сервера.
+  8. Переподключение не помогло — тогда перезапускаем сервер.
 
 Без телефона: adb, Windows и время подменены.
 """
@@ -229,6 +231,41 @@ check("пока идёт лечение — «слепоту» не лечим",
 webui.HUB["healing"] = False
 webui._hub_seen()
 check("без лечения «слепота» лечится как раньше", len(blinds) == 1)
+
+print("7. телефон завис в «offline» — лечим без перезапуска сервера")
+adb.devices = lambda strict=False: list(state["adb"])
+adb.heal_lost = real_heal
+state["win"] = [{"serial": "AAA", "problem": 0}, {"serial": "BBB", "problem": 0}]
+order = []
+
+
+def soft():
+    order.append("reconnect")
+    state["adb"] = [("aaa", "device"), ("bbb", "device")]
+    return True
+
+
+adb._reconnect_offline = soft
+adb._restart_server = lambda: (order.append("restart"), fake_restart())[1]
+state["adb"] = [("aaa", "device"), ("bbb", "offline")]
+if os.path.exists(adb._HEAL_FILE):
+    os.remove(adb._HEAL_FILE)
+res = adb.heal_lost(["bbb"])
+check(f"переподключили, сервер не трогали: {res}",
+      not res["restarted"] and res["back"] == ["bbb"] and not res["lost"]
+      and order == ["reconnect"])
+
+print("8. «offline» переподключением не лечится — тогда перезапускаем сервер")
+adb.HEAL_RECONNECT_WAIT = 0.0          # не ждём впустую: переподключение не помогло
+adb._reconnect_offline = lambda: (order.append("reconnect"), False)[1]
+order.clear()
+state["adb"] = [("aaa", "device"), ("bbb", "offline")]
+if os.path.exists(adb._HEAL_FILE):
+    os.remove(adb._HEAL_FILE)
+res = adb.heal_lost(["bbb"])
+check(f"сначала переподключение, потом перезапуск: {res}",
+      res["restarted"] and res["back"] == ["bbb"] and not res["lost"]
+      and order == ["reconnect", "restart"])
 
 print("\nИТОГ:", "всё зелёное" if ok else "ЕСТЬ ПАДЕНИЯ")
 sys.exit(0 if ok else 1)
