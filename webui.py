@@ -1862,6 +1862,8 @@ def _hub_seen():
     HUB["blind_since"] = HUB.get("blind_since") or now
     if now - HUB["blind_since"] < HUB_BLIND_AFTER and HUB["devices"]:
         return None
+    if HUB.get("healing"):
+        return None                     # сервер уже перезапускают — не мешаем
     if adb.heal_if_blind():
         quiet = now - HUB["blind_since"]
         usbdiag.adb_restarted(quiet)
@@ -1873,6 +1875,88 @@ def _hub_seen():
         except adb.AdbError:
             seen = None
     return seen or []
+
+
+# Сколько секунд телефон должен быть потерян adb при ЖИВОМ USB, прежде чем
+# лечить. 22.12: четыре телефона с одного хаба пропали из adb разом, Windows
+# видела все девять, а окно молчало — оно умело лечить только полную «слепоту»
+# (adb.heal_if_blind). Перезапуск сервера роняет на 10-15 с и живые телефоны,
+# поэтому сначала ждём: телефон мог мигнуть и вернуться сам.
+HUB_LOST_AFTER = 20.0
+# Не чаще раза в столько секунд пробовать лечить: если телефон не вернулся,
+# дёргать сервер каждым опросом нельзя (кулдаун есть и в adb.heal_lost).
+HUB_HEAL_EVERY = 30.0
+# Профилактика: раз в столько секунд — лёгкая команда на каждый живой телефон.
+# Пустой USB-канал Windows усыпляет, и adb-сервер теряет связь с телефоном
+# («read failed» 22.12 — разом у всех телефонов одного хаба). Пока по каналу
+# идёт обмен, порт не засыпает.
+KEEPALIVE_EVERY = 20.0
+# Раз в столько проходов профилактики (по 20 с) обновлять сетевые адреса
+# телефонов и включать им приём по сети — страховка на случай обрыва кабеля
+# (см. adb.wifi_refresh и adb.heal_lost).
+WIFI_REFRESH_EVERY = 30
+
+
+def _hub_heal_lost(seen):
+    """Телефоны, которых adb потерял при живом USB: лечим сами, в фоне.
+
+    Лечение перезапускает сервер adb и ждёт возврата телефонов — делать это в
+    потоке опроса нельзя, окно замерло бы на полминуты. Возвращает поток
+    лечения (или None, если лечить нечего).
+    """
+    if not seen or HUB.get("healing"):
+        return None
+    live = {serial for serial, state in seen if state == "device"}
+    states = dict(seen)
+    lost = HUB.setdefault("lost_since", {})
+    now = time.time()
+
+    # Те, что были на связи у окна и пропали…
+    missing = {d["serial"] for d in HUB["devices"]} - live
+    # …и те, кого Windows видит, а adb не показывает вовсе: так бывает со
+    # старта, когда сервер потерял телефоны ещё до запуска программы.
+    absent = {d["serial"] for d in devices.known(sorted(live))} - live - missing
+    if absent:
+        win = usbdiag.usb_devices()
+        if win is not None:
+            in_windows = {d["serial"] for d in win if d["serial"]}
+            missing |= {s for s in absent if s.upper() in in_windows}
+    # «Не авторизован» — телефон на связи и ждёт нажатия на экране: перезапуск
+    # сервера тут ни при чём.
+    missing = {s for s in missing if states.get(s) != "unauthorized"}
+
+    for serial in sorted(missing):
+        lost.setdefault(serial, now)
+    for serial in list(lost):
+        if serial in live:
+            lost.pop(serial, None)
+    if now - HUB.get("heal_at", 0.0) < HUB.get("heal_wait", HUB_HEAL_EVERY):
+        return None
+    waiting = sorted(s for s, since in lost.items() if now - since >= HUB_LOST_AFTER)
+    if not waiting:
+        return None
+    HUB["healing"] = True
+    HUB["heal_at"] = now
+
+    def work():
+        try:
+            result = adb.heal_lost(waiting)
+            for serial in result.get("back") or []:
+                lost.pop(serial, None)
+            # Не вернулись — пауза до следующей попытки растёт, но не дальше
+            # минуты: настоящий кулдаун (и на перезапуск сервера, и на
+            # переподключение) держит adb, и он один на все процессы.
+            wait = HUB.get("heal_wait", HUB_HEAL_EVERY)
+            HUB["heal_wait"] = (min(wait * 2, 60.0) if result.get("lost")
+                                else HUB_HEAL_EVERY)
+        except Exception as e:                    # пульт не должен падать
+            print(f"[adb] лечение не задалось: {type(e).__name__}: {e}", flush=True)
+        finally:
+            HUB["healing"] = False
+
+    worker = threading.Thread(target=work, daemon=True, name="hub-heal")
+    worker.start()
+    return worker
 
 
 def _hub_note_changes(live):
@@ -1904,6 +1988,7 @@ def _hub_refresh():
     seen = _hub_seen()
     if seen is None:
         return                       # короткий сбой adb: прежний список в силе
+    _hub_heal_lost(seen)             # кого adb потерял при живом USB — лечим
     for serial, state in seen:
         name = HUB["names"].get(serial, "")
         if state == "device" and not name:
@@ -1945,6 +2030,37 @@ def _hub_loop():
         except Exception as e:                        # пульт не должен падать
             print(f"[пульт] сбой опроса телефонов: {type(e).__name__}: {e}", flush=True)
         time.sleep(HUB_EVERY)
+
+
+def _hub_keepalive_loop():
+    """Профилактика: будит USB-канал каждого живого телефона лёгкой командой.
+
+    22.12: телефоны одного внутреннего хаба теряли связь разом («read failed»),
+    хотя Windows видела их как ни в чём не бывало, а счётчики USB не менялись.
+    Пустой канал Windows усыпляет — а по спящему порту adb-сервер читать не
+    может. Команда `echo` канал будит и заодно показывает, что телефон жив.
+
+    Раз в WIFI_REFRESH_EVERY проходов ещё и обновляет сетевые адреса живых
+    телефонов и включает им приём по сети: если кабель всё-таки отвалится,
+    лечение подключит тот же телефон по Wi-Fi (adb.heal_lost).
+    """
+    rounds = 0
+    while True:
+        time.sleep(KEEPALIVE_EVERY)
+        try:
+            live = [d["serial"] for d in list(HUB.get("devices") or [])
+                    if d.get("state") == "device"]
+            for serial in live:
+                try:
+                    adb.raw("-s", serial, "shell", "echo", "ping",
+                            check=False, timeout=8)
+                except adb.AdbError:
+                    pass
+            rounds += 1
+            if live and (rounds - 1) % WIFI_REFRESH_EVERY == 0:
+                adb.wifi_refresh(live)
+        except Exception as e:                    # пульт не должен падать
+            print(f"[пульт] сбой профилактики: {type(e).__name__}: {e}", flush=True)
 
 
 def _hub_phones():
@@ -2296,6 +2412,8 @@ def run(port=PORT, open_browser=True):
     config.set_stop(False)
     # Телефоны, их службы и сводки для переключателя.
     threading.Thread(target=_hub_loop, daemon=True).start()
+    # Профилактика: USB-канал живых телефонов не должен засыпать.
+    threading.Thread(target=_hub_keepalive_loop, daemon=True).start()
 
     httpd = Server((HOST, port), Handler)
 

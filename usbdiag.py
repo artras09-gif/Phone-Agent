@@ -687,12 +687,20 @@ def report(rows):
                        ("adb_error", "ошибок adb «нет устройства/offline»"),
                        ("adb_silent", "раз сервер adb не отвечал"),
                        ("adb_restart", "перезапусков сервера adb"),
+                       ("adb_heal_lost", "лечений потерянных телефонов (перезапуск сервера)"),
+                       ("adb_heal_skip", "пропущенных лечений (Windows не видела телефон)"),
                        ("usb_problem", "устройств USB с ошибкой в Windows")):
         if kinds.get(kind):
             extra.append(f"  {kinds[kind]:4}  {text}")
     if extra:
         out.append("\nПрочее:")
         out.extend(extra)
+    healed = [r for r in rows if r["kind"] == "adb_heal_result"]
+    if healed:
+        still = sorted({s for r in healed for s in (r.get("lost") or [])})
+        out.append(f"\nЛечение потерянных телефонов: попыток {len(healed)}"
+                   + (f", не вернулись: {', '.join(still)} — нужен кабель или перезагрузка"
+                      if still else ", все вернулись"))
     problems = [r for r in rows if r["kind"] == "usb_problem"]
     for r in problems[-8:]:
         code = r.get("code")

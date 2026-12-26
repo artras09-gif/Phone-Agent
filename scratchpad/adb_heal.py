@@ -16,6 +16,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 import adb  # noqa: E402
+import gate  # noqa: E402
+import tempfile  # noqa: E402
+
+# Лечение пишет общее состояние в файл и берёт замок на все процессы: тест не
+# должен трогать настоящие — иначе он на 10 минут заблокировал бы лечение
+# настоящей программы.
+tmp = tempfile.mkdtemp(prefix="pa_adb_heal_")
+adb._HEAL_FILE = os.path.join(tmp, "adb_heal.json")
+adb._HEAL_GATE = gate.Gate("adb-heal-test", 1, os.path.join(tmp, "gates"))
+
+
+def reset_cooldown():
+    if os.path.exists(adb._HEAL_FILE):
+        os.remove(adb._HEAL_FILE)
+
 
 ok = True
 
@@ -75,11 +90,12 @@ calls = []
 adb.raw = lambda *a, **k: calls.append(a[0]) or ""
 adb._hold_port = lambda port, settle, grab=5.0: True
 adb.time.sleep = lambda s: None
-adb._HEALED["at"] = 0
+reset_cooldown()
 check("телефонов не видно — сервер перезапущен", adb.heal_if_blind() is True
       and calls == ["kill-server", "start-server"])
 calls.clear()
-check("через секунду снова — не трогаем (раз в минуту)", adb.heal_if_blind() is False and not calls)
+check("через секунду снова — не трогаем (общий кулдаун на перезапуск)",
+      adb.heal_if_blind() is False and not calls)
 
 # Сервер завис (21.12): kill-server уходит по таймауту — лечение не падает,
 # зависший СВОЙ adb снимается, сервер поднимается заново.
@@ -95,7 +111,7 @@ def hung(*a, **k):
 
 
 adb.raw = hung
-adb._HEALED["at"] = 0
+reset_cooldown()
 calls.clear()
 try:
     healed = adb.heal_if_blind()
